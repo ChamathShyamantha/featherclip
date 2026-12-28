@@ -21,7 +21,7 @@ use crate::library::{self, fmt_length};
 use crate::log;
 use crate::overlay;
 use crate::ui::{self, Page};
-use crate::util::{exe_dir, mb, memory_usage, wide};
+use crate::util::{data_dir, mb, memory_usage, wide};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_NOTE: u32 = WM_APP + 2;
@@ -361,7 +361,7 @@ unsafe fn menu_command(tray: &Tray, id: usize) {
             let _ = std::fs::create_dir_all(&dir);
             library::open(&dir);
         }
-        CMD_LOG => library::open(&exe_dir().join("featherclip.log")),
+        CMD_LOG => library::open(&data_dir().join("featherclip.log")),
         CMD_QUIT => command(Command::Quit),
         _ => {}
     }

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
@@ -60,8 +60,46 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The package family name when Featherclip runs as an installed package
+/// (the Microsoft Store version); `None` for a plain exe.
+pub fn package_family() -> Option<&'static str> {
+    static FAMILY: OnceLock<Option<String>> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| unsafe {
+            use windows::Win32::Foundation::ERROR_SUCCESS;
+            use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+            let mut name = [0u16; 128];
+            let mut len = name.len() as u32;
+            if GetCurrentPackageFamilyName(&mut len, Some(windows::core::PWSTR(name.as_mut_ptr()))) != ERROR_SUCCESS {
+                return None;
+            }
+            // `len` counts the terminating null.
+            Some(String::from_utf16_lossy(&name[..(len as usize).saturating_sub(1)]))
+        })
+        .as_deref()
+}
+
+/// Where the settings file and the log live. A plain exe keeps them beside
+/// itself. An installed package cannot write to its own folder, so it uses
+/// the data folder Windows gives it (and removes on uninstall).
+pub fn data_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if let (Some(family), Some(local)) = (package_family(), std::env::var_os("LOCALAPPDATA")) {
+            let dir = PathBuf::from(local).join("Packages").join(family).join("LocalState");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
+        }
+        exe_dir()
+    })
+    .clone()
+}
+
+/// Starts the log file afresh. Only the copy that holds the single-instance
+/// lock calls this, so a second launch cannot wipe the first one's log.
 pub fn init_log() {
-    *LOG.lock().unwrap() = File::create(exe_dir().join("featherclip.log")).ok();
+    *LOG.lock().unwrap() = File::create(data_dir().join("featherclip.log")).ok();
 }
 
 pub fn log_line(s: &str) {

@@ -7,7 +7,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use windows::core::{w, BOOL, PCWSTR};
+use windows::core::{w, BOOL, HSTRING, PCWSTR};
+use windows::ApplicationModel::{StartupTask, StartupTaskState};
 use windows::Win32::Foundation::{GlobalFree, ERROR_SUCCESS, HANDLE, HWND, POINT};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -17,7 +18,8 @@ use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetK
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::util::wide;
+use crate::log;
+use crate::util::{package_family, wide};
 
 pub struct Clip {
     pub path: PathBuf,
@@ -239,12 +241,50 @@ pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Featherclip");
 
+/// The Store version cannot use the registry (Windows keeps a private copy
+/// of it for each package), so it asks for the start-up task declared in
+/// its package manifest instead.
+const STARTUP_TASK: &str = "FeatherclipStartup";
+
+fn startup_task() -> Option<StartupTask> {
+    match StartupTask::GetAsync(&HSTRING::from(STARTUP_TASK)).and_then(|found| found.join()) {
+        Ok(task) => Some(task),
+        Err(e) => {
+            log!("the start-up task is not available: {e}");
+            None
+        }
+    }
+}
+
+fn task_is_on(state: StartupTaskState) -> bool {
+    state == StartupTaskState::Enabled || state == StartupTaskState::EnabledByPolicy
+}
+
 pub fn starts_with_windows() -> bool {
+    if package_family().is_some() {
+        return startup_task().and_then(|task| task.State().ok()).is_some_and(task_is_on);
+    }
     let mut size = 0u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, Some(&mut size)) == ERROR_SUCCESS }
 }
 
 pub fn set_starts_with_windows(on: bool) -> bool {
+    if package_family().is_some() {
+        let Some(task) = startup_task() else { return false };
+        if !on {
+            return task.Disable().is_ok();
+        }
+        return match task.RequestEnableAsync().and_then(|asked| asked.join()) {
+            Ok(state) => {
+                log!("start with Windows: Windows answered with state {}", state.0);
+                task_is_on(state)
+            }
+            Err(e) => {
+                log!("start with Windows: {e}");
+                false
+            }
+        };
+    }
     unsafe {
         if on {
             let Ok(exe) = std::env::current_exe() else { return false };

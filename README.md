@@ -20,6 +20,16 @@ It is built around one goal: **use as little RAM as possible.**
   is open. Close it and the recorder carries on in the tray at the same size
   as before.
 
+## Download
+
+Get `featherclip.exe` from the
+[latest release](https://github.com/ChamathShyamantha/featherclip/releases/latest)
+and run it. There is nothing to install: keep the file wherever you like. It
+needs 64-bit Windows 10 (version 2004 or later) or Windows 11.
+
+The exe is not code-signed, so the first time you run it Windows may show
+"Windows protected your PC". Choose *More info*, then *Run anyway*.
+
 ## What it does that clippers usually do not
 
 - **It shows you that it is working.** The vessel fills as the replay buffer
@@ -81,7 +91,7 @@ It can be switched off in Settings.
 | `Ctrl+Shift+F10` | Start / stop a recording |
 
 Clips and recordings go to `Videos\Featherclip`, named after the program that
-was in the foreground, for example `eldenring clip 2026-12-28 21-04-11.mp4`.
+was in the foreground, for example `nightfall clip 2026-12-28 21-04-11.mp4`.
 
 Both shortcuts can be changed in Settings. Right-click the tray icon for a menu
 with the same actions, the clips folder, the log and the current memory use.
@@ -242,6 +252,32 @@ icon, widget buttons). A few hidden flags help with development:
 Other programs can trigger the tray commands by posting `WM_COMMAND` to the
 window with class `FeatherclipTray`: `100` saves a clip, `101` starts or stops
 a recording, `106` opens the window.
+
+### Microsoft Store package
+
+```powershell
+.\store\build.ps1
+```
+
+packs the release build into `target\store\Featherclip_<version>_x64.msix`
+and draws the listing screenshots. It needs `makeappx.exe` and `makepri.exe`
+from the Windows SDK and no certificate, because the Store signs the package.
+Run without arguments it makes a test package; for an upload, pass the
+`-Identity`, `-Publisher` and `-PublisherName` values from Partner Center's
+*Product identity* page. The text for the listing is in
+[store/listing.md](store/listing.md) and the privacy policy in
+[PRIVACY.md](PRIVACY.md).
+
+The same exe runs both ways. Installed as a package it differs in two places:
+
+- Windows does not let a package write to its own folder, so the settings and
+  the log live in the package's data folder
+  (`%LOCALAPPDATA%\Packages\<package>\LocalState`) and go when the app is
+  uninstalled.
+- *Start with Windows* switches on the start-up task declared in
+  [store/AppxManifest.xml](store/AppxManifest.xml) instead of writing to the
+  registry. The app draws its own package icons
+  (`featherclip.exe --store-art <folder>`).
 
 ## Limitations
 

@@ -30,7 +30,7 @@ use crate::gfx::*;
 use crate::library::{self, fmt_age, fmt_clock, fmt_length, fmt_size, Clip, DurationCache};
 use crate::overlay;
 use crate::tray::{self, Command};
-use crate::util::{exe_dir, memory_usage, now, wide, SEC};
+use crate::util::{data_dir, memory_usage, now, package_family, wide, SEC};
 
 const WIDTH: f32 = 980.0;
 const HEIGHT: f32 = 640.0;
@@ -499,22 +499,7 @@ impl Ui {
     }
 
     fn top_bar(&mut self, p: &Painter) {
-        // The mark: a feather, filled with the liquid.
-        let (x, y) = (30.0, 20.0);
-        if let Some(feather) = p.path(|sink| unsafe {
-            use windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT;
-            sink.BeginFigure(v2(x + 3.0, y + 27.0), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(x + 1.0, y + 12.0), point2: v2(x + 12.0, y + 2.0), point3: v2(x + 27.0, y + 1.0) });
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(x + 28.0, y + 15.0), point2: v2(x + 18.0, y + 26.0), point3: v2(x + 3.0, y + 27.0) });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        }) {
-            if let Some(brush) = p.linear(&[(0.0, AQUA), (1.0, PERI)], (x, y + 28.0), (x + 28.0, y)) {
-                p.fill_path_with(&feather, &brush);
-            }
-            p.line(x + 5.5, y + 24.5, x + 21.0, y + 8.0, ABYSS.a(0.55), 1.5);
-            p.line(x + 11.0, y + 18.6, x + 12.0, y + 11.5, ABYSS.a(0.40), 1.2);
-            p.line(x + 11.0, y + 18.6, x + 18.5, y + 17.5, ABYSS.a(0.40), 1.2);
-        }
+        feather(p, 30.0, 20.0, 1.0);
         p.text("Featherclip", rect(70.0, 16.0, 150.0, 38.0), display(19.0, 600), FOAM, Align::Left);
 
         let pages = [Page::Replay, Page::Clips, Page::Settings];
@@ -986,9 +971,9 @@ impl Ui {
         } else {
             p.text(concat!("Featherclip ", env!("CARGO_PKG_VERSION")), rect(card.x + 24.0, card.y + 18.0, card.w - 48.0, 28.0), HEADING, FOAM, Align::Left);
             p.text("No account, no ads, nothing sent anywhere.", rect(card.x + 24.0, card.y + 52.0, card.w - 48.0, 22.0), BODY, FOAM.a(0.86), Align::Left);
-            p.text("Settings are kept in featherclip.ini beside the app.", rect(card.x + 24.0, card.y + 74.0, card.w - 48.0, 22.0), BODY, FOAM.a(0.60), Align::Left);
+            p.text("Settings are kept in featherclip.ini on this PC.", rect(card.x + 24.0, card.y + 74.0, card.w - 48.0, 22.0), BODY, FOAM.a(0.60), Align::Left);
             if self.button(p, SET_LOG, rect(card.x + 24.0, card.bottom() - 62.0, 130.0, 40.0), "Show log", Kind::Glass, None) {
-                self.after.push(After::OpenPath(exe_dir().join("featherclip.log")));
+                self.after.push(After::OpenPath(data_dir().join("featherclip.log")));
             }
         }
     }
@@ -1283,7 +1268,10 @@ unsafe fn run(hwnd: HWND, after: After) {
             with(|ui| {
                 ui.autostart = library::starts_with_windows();
                 if !ok {
-                    ui.say(false, "Windows did not accept that change");
+                    // Someone who switched the Store version off in Task
+                    // Manager or Settings has to switch it back on there.
+                    let why = if on && package_family().is_some() { "Windows has this switched off. Allow it in Settings, Apps, Startup" } else { "Windows did not accept that change" };
+                    ui.say(false, why);
                 }
             });
         }
@@ -1426,6 +1414,68 @@ pub fn is_binding() -> bool {
 
 // -------------------------------------------------------------- screenshots
 
+/// Draws into an off-screen bitmap and writes it as a PNG. `width` and
+/// `height` are in the units `draw` works in; the file is `scale` times that.
+unsafe fn render_png(gfx: &Rc<Gfx>, wic: &IWICImagingFactory, file: &Path, width: f32, height: f32, scale: f32, draw: &mut dyn FnMut(&Painter)) -> windows::core::Result<()> {
+    let (w, h) = ((width * scale).round() as u32, (height * scale).round() as u32);
+    let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+    let rt = gfx.d2d.CreateWicBitmapRenderTarget(&bitmap, &Gfx::target_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE, 96.0 * scale))?;
+    let p = Painter::new(gfx.clone(), rt)?;
+    p.rt.BeginDraw();
+    draw(&p);
+    p.rt.EndDraw(None, None)?;
+    drop(p);
+    let path = wide(&file.to_string_lossy());
+    let stream = wic.CreateStream()?;
+    stream.InitializeFromFilename(PCWSTR(path.as_ptr()), GENERIC_WRITE.0)?;
+    let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+    encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+    let mut frame = None;
+    encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+    let frame = frame.ok_or_else(windows::core::Error::empty)?;
+    frame.Initialize(None)?;
+    frame.SetSize(w, h)?;
+    let mut format = GUID_WICPixelFormat32bppBGRA;
+    frame.SetPixelFormat(&mut format)?;
+    frame.WriteSource(&bitmap, std::ptr::null())?;
+    frame.Commit()?;
+    encoder.Commit()
+}
+
+/// Developer tool: draws the icons a Microsoft Store package needs, named
+/// the way Windows looks them up. `featherclip.exe --store-art <folder>`.
+pub fn store_art(dir: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let _ = std::fs::create_dir_all(dir);
+        let gfx = Gfx::new()?;
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        // File name, size in pixels, and how much of the picture the icon fills.
+        let mut art: Vec<(String, u32, f32)> = vec![
+            ("StoreLogo.scale-100.png".into(), 50, 1.0),
+            ("StoreLogo.scale-200.png".into(), 100, 1.0),
+            ("Square150x150Logo.scale-100.png".into(), 150, 0.56),
+            ("Square150x150Logo.scale-200.png".into(), 300, 0.56),
+            ("Square44x44Logo.scale-100.png".into(), 44, 1.0),
+            ("Square44x44Logo.scale-200.png".into(), 88, 1.0),
+        ];
+        // The taskbar, Start and Alt+Tab ask for an exact size without a plate.
+        for size in [16, 24, 32, 48, 256] {
+            for form in ["", "_altform-unplated", "_altform-lightunplated"] {
+                art.push((format!("Square44x44Logo.targetsize-{size}{form}.png"), size, 1.0));
+            }
+        }
+        for (name, pixels, fill) in art {
+            let n = pixels as f32;
+            render_png(&gfx, &wic, &dir.join(name), n, n, 1.0, &mut |p| {
+                p.clear(ABYSS.a(0.0));
+                let size = n * fill;
+                app_tile(p, (n - size) / 2.0, (n - size) / 2.0, size);
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Developer tool: renders every page, and the widget, to PNG files without
 /// opening a window. `featherclip.exe --ui-shot <folder>`.
 pub fn screenshots(dir: &Path) -> windows::core::Result<()> {
@@ -1433,34 +1483,10 @@ pub fn screenshots(dir: &Path) -> windows::core::Result<()> {
         let _ = std::fs::create_dir_all(dir);
         let gfx = Gfx::new()?;
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let scale = 1.5f32;
-        let render = |name: &str, width: f32, height: f32, draw: &mut dyn FnMut(&Painter)| -> windows::core::Result<()> {
-            let (w, h) = ((width * scale) as u32, (height * scale) as u32);
-            let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
-            let rt = gfx.d2d.CreateWicBitmapRenderTarget(&bitmap, &Gfx::target_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE, 96.0 * scale))?;
-            let p = Painter::new(gfx.clone(), rt)?;
-            p.rt.BeginDraw();
-            draw(&p);
-            p.rt.EndDraw(None, None)?;
-            drop(p);
-            let path = wide(&dir.join(name).to_string_lossy());
-            let stream = wic.CreateStream()?;
-            stream.InitializeFromFilename(PCWSTR(path.as_ptr()), GENERIC_WRITE.0)?;
-            let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-            let mut frame = None;
-            encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-            let frame = frame.ok_or_else(windows::core::Error::empty)?;
-            frame.Initialize(None)?;
-            frame.SetSize(w, h)?;
-            let mut format = GUID_WICPixelFormat32bppBGRA;
-            frame.SetPixelFormat(&mut format)?;
-            frame.WriteSource(&bitmap, std::ptr::null())?;
-            frame.Commit()?;
-            encoder.Commit()
-        };
+        let render = |name: &str, width: f32, height: f32, draw: &mut dyn FnMut(&Painter)| render_png(&gfx, &wic, &dir.join(name), width, height, 1.5, draw);
 
-        let shared = Arc::new(Shared::new(Config::default()));
+        // A made-up folder, so the pictures can be published as they are.
+        let shared = Arc::new(Shared::new(Config { output_dir: PathBuf::from("C:\\Clips"), ..Config::default() }));
         let sample = |name: &str, bytes: u64, seconds: f64, age: u64, recording: bool| Clip {
             path: PathBuf::from(format!("C:\\Clips\\{name}.mp4")),
             name: name.to_string(),
@@ -1469,17 +1495,18 @@ pub fn screenshots(dir: &Path) -> windows::core::Result<()> {
             seconds: Some(seconds),
             recording,
         };
+        // Made-up game names: these pictures go on the Store listing.
         let clips = || {
             vec![
-                sample("eldenring clip 2026-12-28 21-04-11", 28_900_000, 30.0, 40, false),
-                sample("valorant clip 2026-12-28 20-41-52", 14_200_000, 15.0, 1_500, false),
-                sample("valorant rec 2026-12-28 19-58-03", 412_000_000, 431.0, 4_100, true),
+                sample("nightfall clip 2026-12-28 21-04-11", 28_900_000, 30.0, 40, false),
+                sample("arenashot clip 2026-12-28 20-41-52", 14_200_000, 15.0, 1_500, false),
+                sample("arenashot rec 2026-12-28 19-58-03", 412_000_000, 431.0, 4_100, true),
                 sample("Desktop clip 2026-12-27 23-15-40", 6_300_000, 30.0, 80_000, false),
-                sample("rocketleague clip 2026-12-27 22-02-19", 31_000_000, 30.0, 90_000, false),
-                sample("eldenring rec 2026-12-26 18-30-00", 1_930_000_000, 2_015.0, 190_000, true),
-                sample("cs2 clip 2026-12-24 17-12-08", 29_400_000, 30.0, 370_000, false),
-                sample("cs2 clip 2026-12-24 16-55-31", 9_800_000, 10.0, 371_000, false),
-                sample("minecraft clip 2026-12-20 12-00-00", 27_000_000, 30.0, 700_000, false),
+                sample("turbokick clip 2026-12-27 22-02-19", 31_000_000, 30.0, 90_000, false),
+                sample("nightfall rec 2026-12-26 18-30-00", 1_930_000_000, 2_015.0, 190_000, true),
+                sample("strikezone clip 2026-12-24 17-12-08", 29_400_000, 30.0, 370_000, false),
+                sample("strikezone clip 2026-12-24 16-55-31", 9_800_000, 10.0, 371_000, false),
+                sample("blockvale clip 2026-12-20 12-00-00", 27_000_000, 30.0, 700_000, false),
             ]
         };
         let shots: [(&str, Page, f64, Option<f64>, bool, bool); 6] = [
@@ -1527,6 +1554,38 @@ pub fn screenshots(dir: &Path) -> windows::core::Result<()> {
         })?;
         Ok(())
     }
+}
+
+/// The mark: a feather filled with the liquid. It is 28 units square at
+/// `scale` 1, with its top-left corner at (`x`, `y`).
+fn feather(p: &Painter, x: f32, y: f32, scale: f32) {
+    use windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT;
+    let at = |dx: f32, dy: f32| v2(x + dx * scale, y + dy * scale);
+    let Some(shape) = p.path(|sink| unsafe {
+        sink.BeginFigure(at(3.0, 27.0), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(1.0, 12.0), point2: at(12.0, 2.0), point3: at(27.0, 1.0) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(28.0, 15.0), point2: at(18.0, 26.0), point3: at(3.0, 27.0) });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }) else {
+        return;
+    };
+    if let Some(brush) = p.linear(&[(0.0, AQUA), (1.0, PERI)], (x, y + 28.0 * scale), (x + 28.0 * scale, y)) {
+        p.fill_path_with(&shape, &brush);
+    }
+    let line = |a: (f32, f32), b: (f32, f32), alpha: f32, width: f32| p.line(x + a.0 * scale, y + a.1 * scale, x + b.0 * scale, y + b.1 * scale, ABYSS.a(alpha), width * scale);
+    line((5.5, 24.5), (21.0, 8.0), 0.55, 1.5);
+    line((11.0, 18.6), (12.0, 11.5), 0.40, 1.2);
+    line((11.0, 18.6), (18.5, 17.5), 0.40, 1.2);
+}
+
+/// The app icon: the feather on a dark rounded tile, `size` units square.
+fn app_tile(p: &Painter, x: f32, y: f32, size: f32) {
+    let tile = rect(x, y, size, size).inset(size * 0.03);
+    let radius = size * 0.23;
+    p.round_grad(tile, radius, rgb(0x12304A), ABYSS, (0.0, 0.0), (1.0, 1.0));
+    p.round_stroke(tile.inset(size * 0.012), radius - size * 0.012, FOAM.a(0.14), (size * 0.024).max(0.6));
+    let mark = size * 0.60;
+    feather(p, x + (size - mark) / 2.0, y + (size - mark) / 2.0, mark / 28.0);
 }
 
 /// Used by the tray after a save, to word the message the same everywhere.

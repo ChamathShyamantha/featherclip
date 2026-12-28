@@ -1,8 +1,9 @@
-//! Settings, read from `featherclip.ini` next to the executable.
+//! Settings, read from `featherclip.ini` next to the executable (or, for the
+//! Microsoft Store version, in the app's data folder).
 
 use std::path::PathBuf;
 
-use crate::util::exe_dir;
+use crate::util::{data_dir, exe_dir};
 
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -136,7 +137,7 @@ fn default_output_dir() -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
-    exe_dir().join("featherclip.ini")
+    data_dir().join("featherclip.ini")
 }
 
 fn truthy(v: &str) -> bool {

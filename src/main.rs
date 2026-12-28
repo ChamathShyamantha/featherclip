@@ -130,7 +130,6 @@ unsafe fn show_running_copy() -> bool {
 
 fn main() {
     util::init_clock();
-    util::init_log();
     util::install_crash_logger();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let test = match args.as_slice() {
@@ -149,12 +148,18 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // Developer tool: draw every screen to PNG files and leave.
+        // Developer tools: draw every screen, or the Store icons, to PNG
+        // files and leave.
         if let [flag, dir] = args.as_slice() {
-            if flag == "--ui-shot" {
-                let result = ui::screenshots(std::path::Path::new(dir));
+            let dir = std::path::Path::new(dir);
+            let result = match flag.as_str() {
+                "--ui-shot" => Some(ui::screenshots(dir)),
+                "--store-art" => Some(ui::store_art(dir)),
+                _ => None,
+            };
+            if let Some(result) = result {
                 if let Err(e) = &result {
-                    log!("screenshots failed: {e}");
+                    log!("drawing failed: {e}");
                 }
                 util::exit(result.is_err() as u32);
             }
@@ -165,6 +170,8 @@ fn main() {
             }
             return;
         }
+        // Only now: a second launch must not wipe the running copy's log.
+        util::init_log();
         if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
             message(&format!("Media Foundation is not available on this PC: {e}"), true);
             return;
