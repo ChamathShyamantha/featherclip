@@ -10,7 +10,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 
-use crate::app::{Feeder, Shared, KEY_INTERVAL};
+use crate::app::{Feeder, Shared, IDLE, KEY_INTERVAL};
 use crate::capture::{Capture, Frame};
 use crate::encoder::{video_type, Encoder, EncoderConfig};
 use crate::log;
@@ -58,6 +58,8 @@ struct VideoSink {
     last_key: i64,
     last_pts: i64,
     reordered: bool,
+    /// Packets are going into the replay buffer.
+    buffering: bool,
 }
 
 impl VideoSink {
@@ -106,7 +108,18 @@ impl VideoSink {
         if let Some(recording) = self.shared.recording.lock().unwrap().as_mut() {
             recording.video(pts, key, &self.scratch);
         }
-        self.feeder.push(&self.shared.video, pts, key, &self.scratch);
+        if self.shared.replay() {
+            self.feeder.push(&self.shared.video, pts, key, &self.scratch);
+            self.buffering = true;
+        } else if self.buffering {
+            // Instant replay was switched off while a recording keeps
+            // capture going: let go of what the buffer held.
+            if let Ok(mut ring) = self.shared.video.try_lock() {
+                ring.clear();
+                self.feeder = Feeder::default();
+                self.buffering = false;
+            }
+        }
     }
 
     /// Takes SPS/PPS from a separate header blob (Annex-B).
@@ -167,10 +180,18 @@ pub fn run(shared: Arc<Shared>) {
     }
     let mut reported = false;
     while !shared.stopping() {
+        if !shared.wants_capture() {
+            // Instant replay is off and nothing is recording: hold nothing
+            // and do nothing until one of them asks for frames.
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
+        }
         match session(&shared) {
-            Ok(()) => break,
+            Ok(()) => reported = false,
             Err(e) => {
                 log!("capture stopped: {e}");
+                *shared.video_params.lock().unwrap() = None;
+                shared.video.lock().unwrap().clear();
                 *shared.status.lock().unwrap() = format!("not capturing: {e}");
                 if !reported {
                     reported = true;
@@ -180,6 +201,9 @@ pub fn run(shared: Arc<Shared>) {
                     if shared.stopping() {
                         return;
                     }
+                    if !shared.wants_capture() {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
@@ -187,7 +211,8 @@ pub fn run(shared: Arc<Shared>) {
     }
 }
 
-/// Runs capture until the app stops (Ok) or something breaks (Err).
+/// Runs capture until the app stops or nothing needs frames any more (Ok),
+/// or something breaks (Err).
 fn session(shared: &Arc<Shared>) -> Result<(), String> {
     let cfg = &shared.cfg;
     let fps = cfg.fps as i64;
@@ -217,6 +242,7 @@ fn session(shared: &Arc<Shared>) -> Result<(), String> {
         last_key: i64::MIN / 2,
         last_pts: i64::MIN,
         reordered: false,
+        buffering: false,
     };
     if let Some(header) = encoder.sequence_header() {
         sink.header(&header);
@@ -246,6 +272,16 @@ fn session(shared: &Arc<Shared>) -> Result<(), String> {
     let mut pool_warned = false;
 
     while !shared.stopping() {
+        if !shared.wants_capture() {
+            // Checked again with the lock held: a recording that starts at
+            // this very moment either sees capture still running or finds
+            // no picture format and waits for the next session's.
+            let mut params = shared.video_params.lock().unwrap();
+            if !shared.wants_capture() {
+                *params = None;
+                break;
+            }
+        }
         let t = now();
         if t < next_due {
             std::thread::sleep(Duration::from_nanos((next_due - t) as u64 * 100));
@@ -323,12 +359,32 @@ fn session(shared: &Arc<Shared>) -> Result<(), String> {
             }
         }
     }
-    // Flush the last frames into the buffer / recording before shutting down.
-    encoder.finish(&mut |pts, data| sink.packet(pts, data));
-    // We only get here when the app is quitting. GPU drivers are prone to
-    // crash when torn down while their worker threads wind down, and Windows
-    // reclaims everything at exit anyway, so skip the teardown.
-    std::mem::forget((encoder, allocator, manager, capture));
+    if shared.stopping() {
+        // Flush the last frames into the buffer / recording before shutting down.
+        encoder.finish(&mut |pts, data| sink.packet(pts, data));
+        // The app is quitting. GPU drivers are prone to crash when torn down
+        // while their worker threads wind down, and Windows reclaims
+        // everything at exit anyway, so skip the teardown.
+        std::mem::forget((encoder, allocator, manager, capture));
+        return Ok(());
+    }
+    // Nothing needs frames: give back the encoder, the GPU memory, the hold
+    // on the screen and the replay buffer. Capture starts again from
+    // nothing when instant replay is switched on or a recording begins.
+    drop(sink);
+    drop(encoder);
+    // The pool would otherwise hold its textures, and with them the
+    // device, until something else let go.
+    unsafe {
+        let _ = allocator.UninitializeSampleAllocator();
+    }
+    drop(allocator);
+    drop(manager);
+    capture.release();
+    drop(capture);
+    shared.video.lock().unwrap().clear();
+    *shared.status.lock().unwrap() = IDLE.to_string();
+    log!("capture is off: nothing needs it");
     Ok(())
 }
 

@@ -28,6 +28,8 @@ pub struct EncoderConfig {
 
 pub struct Encoder {
     mft: IMFTransform,
+    /// What the encoder was made from; it has to be told when we are done.
+    activate: IMFActivate,
     /// Present for asynchronous (hardware) encoders.
     events: Option<IMFMediaEventGenerator>,
     codec: Option<ICodecAPI>,
@@ -195,7 +197,17 @@ impl Encoder {
 
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-        Ok(Encoder { mft, events, codec, need_input: 0, out_sample, finished: false, name: name.to_string(), hardware: manager.is_some() })
+        Ok(Encoder {
+            mft,
+            activate: activate.clone(),
+            events,
+            codec,
+            need_input: 0,
+            out_sample,
+            finished: false,
+            name: name.to_string(),
+            hardware: manager.is_some(),
+        })
     }
 
     /// Feeds one frame. Finished packets are handed to `sink` as
@@ -370,6 +382,7 @@ impl Drop for Encoder {
             if let Ok(shutdown) = self.mft.cast::<IMFShutdown>() {
                 let _ = shutdown.Shutdown();
             }
+            let _ = self.activate.ShutdownObject();
         }
     }
 }

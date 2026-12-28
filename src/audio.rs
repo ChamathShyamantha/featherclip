@@ -2,6 +2,7 @@
 //! encode it to AAC and feed the replay buffer.
 
 use std::mem::ManuallyDrop;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -125,6 +126,8 @@ struct Track {
     /// PCM blocks handed to the encoder so far.
     blocks_in: i64,
     block: Vec<i16>,
+    /// Packets are going into the replay buffer.
+    buffering: bool,
 }
 
 impl Track {
@@ -136,7 +139,7 @@ impl Track {
             self.block.extend_from_slice(&pcm[..take]);
             pcm = &pcm[take..];
             if self.block.len() == full {
-                let (shared, feeder, anchor, frames_out) = (&self.shared, &mut self.feeder, self.anchor, &mut self.frames_out);
+                let (shared, feeder, anchor, frames_out, buffering) = (&self.shared, &mut self.feeder, self.anchor, &mut self.frames_out, &mut self.buffering);
                 let time = self.blocks_in * FRAME as i64 * SEC / RATE as i64;
                 self.blocks_in += 1;
                 unsafe {
@@ -146,7 +149,17 @@ impl Track {
                         if let Some(recording) = shared.recording.lock().unwrap().as_mut() {
                             recording.audio(pts, packet);
                         }
-                        feeder.push(&shared.audio, pts, true, packet);
+                        if shared.replay() {
+                            feeder.push(&shared.audio, pts, true, packet);
+                            *buffering = true;
+                        } else if *buffering {
+                            // Instant replay went off during a recording.
+                            if let Ok(mut ring) = shared.audio.try_lock() {
+                                ring.clear();
+                                *feeder = Feeder::default();
+                                *buffering = false;
+                            }
+                        }
                     })?;
                 }
                 self.block.clear();
@@ -179,7 +192,8 @@ unsafe fn default_device(enumerator: &IMMDeviceEnumerator) -> Result<(IMMDevice,
     Ok((device, name))
 }
 
-/// Captures until the app stops or the default playback device changes.
+/// Captures until the app stops, nothing needs sound any more, or the
+/// default playback device changes.
 unsafe fn session(shared: &Arc<Shared>) -> Result<()> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let (device, device_id) = default_device(&enumerator)?;
@@ -213,14 +227,22 @@ unsafe fn session(shared: &Arc<Shared>) -> Result<()> {
         frames_out: 0,
         blocks_in: 0,
         block: Vec::with_capacity(FRAME * CHANNELS as usize),
+        buffering: false,
     };
     *shared.audio_params.lock().unwrap() = Some(AudioParams { sample_rate: RATE, channels: CHANNELS as u16, bitrate });
     client.Start()?;
     log!("audio: capturing system sound, AAC {} kbit/s", bitrate / 1000);
+    shared.audio_live.store(true, Ordering::Relaxed);
+    let ended = capture_loop(shared, &enumerator, &device_id, &capture, &mut track);
+    shared.audio_live.store(false, Ordering::Relaxed);
+    let _ = client.Stop();
+    ended
+}
 
+unsafe fn capture_loop(shared: &Arc<Shared>, enumerator: &IMMDeviceEnumerator, device_id: &str, capture: &IAudioCaptureClient, track: &mut Track) -> Result<()> {
     let mut last_packet = now();
     let mut last_device_check = now();
-    while !shared.stopping() {
+    while !shared.stopping() && shared.wants_capture() {
         std::thread::sleep(Duration::from_millis(10));
         loop {
             if capture.GetNextPacketSize()? == 0 {
@@ -268,7 +290,7 @@ unsafe fn session(shared: &Arc<Shared>) -> Result<()> {
         }
         if t - last_device_check > 2 * SEC {
             last_device_check = t;
-            match default_device(&enumerator) {
+            match default_device(enumerator) {
                 Ok((_, id)) if id == device_id => {}
                 _ => {
                     log!("audio: playback device changed");
@@ -277,7 +299,6 @@ unsafe fn session(shared: &Arc<Shared>) -> Result<()> {
             }
         }
     }
-    let _ = client.Stop();
     Ok(())
 }
 
@@ -287,6 +308,15 @@ pub fn run(shared: Arc<Shared>) {
     }
     let mut warned = false;
     while !shared.stopping() {
+        if !shared.wants_capture() {
+            // Nothing is listening: let go of the sound device and the
+            // encoder, and of what the replay buffer held.
+            shared.audio.lock().unwrap().clear();
+            while !shared.stopping() && !shared.wants_capture() {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            continue;
+        }
         let pause = match unsafe { session(&shared) } {
             Ok(()) => {
                 warned = false;
@@ -303,6 +333,9 @@ pub fn run(shared: Arc<Shared>) {
         for _ in 0..pause {
             if shared.stopping() {
                 return;
+            }
+            if !shared.wants_capture() {
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }

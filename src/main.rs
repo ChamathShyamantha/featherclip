@@ -48,15 +48,19 @@ fn message(text: &str, error: bool) {
 }
 
 fn report_memory(shared: &Shared, cpu_at_start: f64, frames_at_start: u64) {
-    let (working_set, private) = memory_usage();
-    let buffered = shared.video.lock().unwrap().used() + shared.audio.lock().unwrap().used();
+    let memory = memory_usage();
+    let (video, audio) = (shared.video.lock().unwrap(), shared.audio.lock().unwrap());
+    let (packets, buffered) = (video.used() + audio.used(), video.held() + audio.held());
+    drop((video, audio));
     let frames = shared.frames.load(Ordering::Relaxed) - frames_at_start;
     let cpu = util::cpu_seconds() - cpu_at_start;
     log!(
-        "memory: {:.1} MB working set, {:.1} MB committed ({:.1} MB of it is buffered video); {} frames, {:.2} s CPU ({:.2} ms per frame)",
-        mb(working_set),
-        mb(private),
+        "memory: {:.1} MB in use as Task Manager counts it ({:.1} MB working set, {:.1} MB committed), {:.1} MB of it the replay buffer holding {:.1} MB of video and sound; {} frames, {:.2} s CPU ({:.2} ms per frame)",
+        mb(memory.in_use),
+        mb(memory.working_set),
+        mb(memory.committed),
         mb(buffered),
+        mb(packets),
         frames,
         cpu,
         cpu * 1000.0 / frames.max(1) as f64
@@ -75,7 +79,8 @@ fn self_test(shared: &Arc<Shared>, mode: &str, seconds: u64) -> bool {
         }
         false
     };
-    if !wait_ready() {
+    // With instant replay off, capture sleeps until the recording wakes it.
+    if shared.replay() && !wait_ready() {
         log!("self-test: capture never started ({})", shared.status.lock().unwrap());
         return false;
     }
@@ -148,13 +153,14 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // Developer tools: draw every screen, or the Store icons, to PNG
-        // files and leave.
+        // Developer tools: draw every screen, the Store icons or the exe's
+        // own icon to files and leave.
         if let [flag, dir] = args.as_slice() {
             let dir = std::path::Path::new(dir);
             let result = match flag.as_str() {
                 "--ui-shot" => Some(ui::screenshots(dir)),
                 "--store-art" => Some(ui::store_art(dir)),
+                "--icon" => Some(ui::icon_file(dir)),
                 _ => None,
             };
             if let Some(result) = result {
@@ -164,7 +170,8 @@ fn main() {
                 util::exit(result.is_err() as u32);
             }
         }
-        if test.is_none() && !only_instance(has("--restart")) {
+        // `--dev` lets a build under test run beside the copy in daily use.
+        if test.is_none() && !has("--dev") && !only_instance(has("--restart")) {
             if !show_running_copy() {
                 message("Featherclip is already running. Look for its icon in the system tray.", false);
             }
@@ -180,12 +187,15 @@ fn main() {
 
     let cfg = config::Config::load();
     log!(
-        "featherclip {} - {} fps, {} kbit/s, {} s replay buffer ({:.0} MB reserved)",
+        "featherclip {} - {} fps, {} kbit/s, {}",
         env!("CARGO_PKG_VERSION"),
         cfg.fps,
         cfg.bitrate_kbps,
-        cfg.clip_seconds,
-        mb(cfg.video_ring_bytes() + cfg.audio_ring_bytes())
+        if cfg.replay {
+            format!("{} s replay buffer (at most {:.0} MB)", cfg.clip_seconds, mb(cfg.video_ring_bytes() + cfg.audio_ring_bytes()))
+        } else {
+            "instant replay off".to_string()
+        }
     );
     let with_audio = cfg.audio;
     let shared = Arc::new(Shared::new(cfg));

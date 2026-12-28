@@ -164,6 +164,20 @@ impl Capture {
         }
     }
 
+    /// Lets go of the screen and of everything made on the graphics card,
+    /// now rather than whenever Direct3D gets round to it. Call before
+    /// dropping a capture that is being put away while the app carries on.
+    pub fn release(&mut self) {
+        self.duplication = None;
+        self.source = None;
+        self.out_views.clear();
+        self.cursor.staging = None;
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+    }
+
     pub fn source_size(&self) -> (u32, u32) {
         self.source.as_ref().map(|s| (s.width, s.height)).unwrap_or((0, 0))
     }

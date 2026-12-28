@@ -25,6 +25,7 @@ use crate::util::{data_dir, mb, memory_usage, wide};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_NOTE: u32 = WM_APP + 2;
+const WM_STARTED: u32 = WM_APP + 3;
 const HOTKEY_CLIP: i32 = 1;
 const HOTKEY_RECORD: i32 = 2;
 // Menu items. Other programs can post these to the "FeatherclipTray"
@@ -35,6 +36,8 @@ const CMD_FOLDER: usize = 102;
 const CMD_LOG: usize = 104;
 const CMD_QUIT: usize = 105;
 pub const CMD_OPEN: usize = 106;
+const CMD_REPLAY: usize = 107;
+const CMD_WIDGET: usize = 108;
 const TIMER_TRIM: usize = 1;
 const MOD_NOREPEAT: u32 = 0x4000;
 
@@ -44,6 +47,10 @@ pub enum Command {
     SaveClip(Option<u32>),
     ToggleRecording,
     OpenWindow,
+    /// Switch instant replay on or off, straight away.
+    SetReplay(bool),
+    /// Show or hide the floating widget, straight away.
+    SetWidget(bool),
     /// Take new settings into use without interrupting capture.
     ApplyLive(Config),
     /// Save new settings and start the app again with them.
@@ -55,6 +62,9 @@ struct Tray {
     shared: Arc<Shared>,
     icon_idle: isize,
     icon_recording: isize,
+    /// The icon for the app window, at the size Windows uses for taskbar
+    /// buttons and Alt+Tab.
+    icon_window: isize,
     taskbar_created: u32,
 }
 
@@ -62,6 +72,9 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static NOTES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static TRAY: OnceLock<Tray> = OnceLock::new();
 static HINTED: AtomicBool = AtomicBool::new(false);
+/// A recording is waiting for capture to wake up, and how that went.
+static STARTING: AtomicBool = AtomicBool::new(false);
+static STARTED: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
 fn window() -> Option<HWND> {
     match WINDOW.load(Ordering::Relaxed) {
@@ -81,12 +94,23 @@ pub fn post_note(title: &str, text: &str) {
     }
 }
 
-/// The app's icon, for the window's title bar and taskbar button.
-pub fn app_icon() -> isize {
-    TRAY.get().map(|t| t.icon_idle).unwrap_or(0)
+/// The app's icon for its window: the large one for the taskbar button and
+/// Alt+Tab, the small one for everything else.
+pub fn app_icon(large: bool) -> isize {
+    TRAY.get().map(|t| if large { t.icon_window } else { t.icon_idle }).unwrap_or(0)
 }
 
-/// A 32x32 round icon drawn in code, so the exe needs no resource file.
+/// The feather, from the icon the exe carries (see build.rs), `size` pixels
+/// square. 0 when this build carries none, as the unit tests do.
+fn feather_icon(size: i32) -> isize {
+    unsafe {
+        let module: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
+        LoadImageW(Some(module), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR).map(|icon| icon.0 as isize).unwrap_or(0)
+    }
+}
+
+/// A 32x32 round icon drawn in code: the red one that says "recording",
+/// and a stand-in for the feather where the exe carries no icon.
 fn make_icon(recording: bool) -> isize {
     const N: usize = 32;
     // Colours are B, G, R.
@@ -142,6 +166,8 @@ unsafe fn show_icon(hwnd: HWND, tray: &Tray, add: bool) {
     data.hIcon = HICON((if recording { tray.icon_recording } else { tray.icon_idle }) as *mut _);
     let tip = if recording {
         format!("Featherclip - recording ({} to stop)", live.hotkey_record)
+    } else if !live.replay {
+        format!("Featherclip - instant replay is off, {} records", live.hotkey_record)
     } else {
         format!("Featherclip - {} saves the last {}", live.hotkey_clip, fmt_length(tray.shared.cfg.clip_seconds as f64))
     };
@@ -198,23 +224,94 @@ unsafe fn save_clip(hwnd: HWND, tray: &Tray, seconds: Option<u32>) {
 }
 
 unsafe fn toggle_recording(hwnd: HWND, tray: &Tray) {
+    if STARTING.load(Ordering::Relaxed) {
+        // One is already on its way.
+        return;
+    }
     if app::is_recording(&tray.shared) {
         match app::stop_recording(&tray.shared) {
             Ok(saved) => announce(hwnd, tray, true, "Recording saved", &describe(&saved), &ui::saved_text(&saved, true)),
             Err(e) => announce(hwnd, tray, false, "Recording failed", &e, &sentence(&e)),
         }
+    } else if tray.shared.video_params.lock().unwrap().is_some() {
+        recording_started(hwnd, tray, app::start_recording(&tray.shared).map(|_| ()));
     } else {
-        match app::start_recording(&tray.shared) {
-            Ok(_) => {
-                let stop = format!("Press {} to stop.", tray.shared.settings().hotkey_record);
-                announce(hwnd, tray, true, "Recording started", &stop, "Recording started");
+        // Capture is asleep (instant replay is off) and takes a moment to
+        // wake. Wait for it on another thread so nothing on screen freezes.
+        STARTING.store(true, Ordering::Relaxed);
+        let shared = tray.shared.clone();
+        let waiting = std::thread::Builder::new().name("start".into()).spawn(move || {
+            let result = app::start_recording(&shared).map(|_| ());
+            *STARTED.lock().unwrap() = Some(result);
+            if let Some(hwnd) = window() {
+                let _ = PostMessageW(Some(hwnd), WM_STARTED, WPARAM(0), LPARAM(0));
             }
-            Err(e) => announce(hwnd, tray, false, "Could not start recording", &e, &sentence(&e)),
+        });
+        if waiting.is_err() {
+            STARTING.store(false, Ordering::Relaxed);
+            recording_started(hwnd, tray, Err("could not start the recording".into()));
         }
     }
     show_icon(hwnd, tray, false);
     overlay::refresh();
     ui::refresh();
+}
+
+unsafe fn recording_started(hwnd: HWND, tray: &Tray, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            let stop = format!("Press {} to stop.", tray.shared.settings().hotkey_record);
+            announce(hwnd, tray, true, "Recording started", &stop, "Recording started");
+        }
+        Err(e) => announce(hwnd, tray, false, "Could not start recording", &e, &sentence(&e)),
+    }
+}
+
+/// Writes one changed setting to the settings file, leaving the rest as
+/// they are. Used by the switches that act straight away.
+unsafe fn save_setting(tray: &Tray, change: impl FnOnce(&mut Config)) -> bool {
+    let mut live = tray.shared.live.write().unwrap();
+    change(&mut live);
+    match live.save() {
+        Ok(()) => true,
+        Err(e) => {
+            log!("could not write the settings file: {e}");
+            false
+        }
+    }
+}
+
+unsafe fn set_replay(hwnd: HWND, tray: &Tray, on: bool) {
+    let written = save_setting(tray, |live| live.replay = on);
+    tray.shared.set_replay(on);
+    log!("instant replay switched {}", if on { "on" } else { "off" });
+    show_icon(hwnd, tray, false);
+    overlay::refresh();
+    ui::quick_setting(|draft| draft.replay = on);
+    let text = match (written, on) {
+        (false, _) => "The settings file could not be written",
+        (true, true) => "Instant replay is on",
+        (true, false) => "Instant replay is off. Nothing is captured until you record",
+    };
+    ui::note(written, text);
+    // Whatever the buffer and the encoder held goes back to Windows.
+    trim_soon();
+}
+
+unsafe fn set_widget(tray: &Tray, on: bool) {
+    let written = save_setting(tray, |live| live.overlay = on);
+    if on {
+        overlay::show(&tray.shared);
+    } else {
+        overlay::hide();
+    }
+    ui::quick_setting(|draft| draft.overlay = on);
+    let text = match (written, on) {
+        (false, _) => "The settings file could not be written",
+        (true, true) => "The floating widget is showing",
+        (true, false) => "The floating widget is hidden",
+    };
+    ui::note(written, text);
 }
 
 /// Registers both hotkeys; returns the ones Windows refused.
@@ -240,6 +337,7 @@ unsafe fn unregister_hotkeys(hwnd: HWND) {
 unsafe fn apply_live(hwnd: HWND, tray: &Tray, new: Config) {
     unregister_hotkeys(hwnd);
     *tray.shared.live.write().unwrap() = new.clone();
+    tray.shared.set_replay(new.replay);
     let written = new.save();
     let failed = register_hotkeys(hwnd, &new);
     if new.overlay {
@@ -248,6 +346,7 @@ unsafe fn apply_live(hwnd: HWND, tray: &Tray, new: Config) {
         overlay::hide();
     }
     show_icon(hwnd, tray, false);
+    overlay::refresh();
     ui::settings_applied();
     if let Err(e) = written {
         log!("could not write the settings file: {e}");
@@ -287,6 +386,8 @@ pub fn command(command: Command) {
             Command::SaveClip(seconds) => save_clip(hwnd, tray, seconds),
             Command::ToggleRecording => toggle_recording(hwnd, tray),
             Command::OpenWindow => ui::open(&tray.shared, None),
+            Command::SetReplay(on) => set_replay(hwnd, tray, on),
+            Command::SetWidget(on) => set_widget(tray, on),
             Command::ApplyLive(new) => apply_live(hwnd, tray, new),
             Command::Restart(new) => restart(hwnd, new),
             Command::Quit => {
@@ -328,16 +429,24 @@ unsafe fn show_menu(hwnd: HWND, tray: &Tray) {
     item(MF_STRING, CMD_OPEN, "Open Featherclip");
     let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
     item(MF_SEPARATOR, 0, "");
-    item(MF_STRING, CMD_CLIP, &format!("Save the last {}\t{}", fmt_length(tray.shared.cfg.clip_seconds as f64), live.hotkey_clip));
+    let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+    item(if live.replay { MF_STRING } else { MF_GRAYED }, CMD_CLIP, &format!("Save the last {}\t{}", fmt_length(tray.shared.cfg.clip_seconds as f64), live.hotkey_clip));
     let record = if app::is_recording(&tray.shared) { "Stop recording" } else { "Start recording" };
     item(MF_STRING, CMD_RECORD, &format!("{record}\t{}", live.hotkey_record));
+    item(MF_SEPARATOR, 0, "");
+    item(checked(live.replay), CMD_REPLAY, "Instant replay (clipping)");
+    item(checked(live.overlay), CMD_WIDGET, "Floating widget");
     item(MF_SEPARATOR, 0, "");
     item(MF_STRING, CMD_FOLDER, "Open clips folder");
     item(MF_STRING, CMD_LOG, "Show log");
     item(MF_SEPARATOR, 0, "");
-    let (working_set, _) = memory_usage();
-    let buffered = tray.shared.video.lock().map(|r| r.used()).unwrap_or(0);
-    item(MF_GRAYED, 0, &format!("Using {:.0} MB RAM ({:.0} MB is the replay buffer)", mb(working_set), mb(buffered)));
+    let (_, buffered) = tray.shared.buffered();
+    let memory = if buffered > 0 {
+        format!("Using {:.0} MB of memory ({:.0} MB is the replay buffer)", mb(memory_usage().in_use), mb(buffered))
+    } else {
+        format!("Using {:.0} MB of memory", mb(memory_usage().in_use))
+    };
+    item(MF_GRAYED, 0, &memory);
     item(MF_GRAYED, 0, &tray.shared.status.lock().unwrap());
     item(MF_SEPARATOR, 0, "");
     item(MF_STRING, CMD_QUIT, "Quit");
@@ -356,6 +465,8 @@ unsafe fn menu_command(tray: &Tray, id: usize) {
         CMD_OPEN => command(Command::OpenWindow),
         CMD_CLIP => command(Command::SaveClip(None)),
         CMD_RECORD => command(Command::ToggleRecording),
+        CMD_REPLAY => command(Command::SetReplay(!tray.shared.replay())),
+        CMD_WIDGET => command(Command::SetWidget(!overlay::is_shown())),
         CMD_FOLDER => {
             let dir = tray.shared.settings().output_dir;
             let _ = std::fs::create_dir_all(&dir);
@@ -413,6 +524,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_STARTED => {
+            STARTING.store(false, Ordering::Relaxed);
+            if let Some(result) = STARTED.lock().unwrap().take() {
+                recording_started(hwnd, tray, result);
+                show_icon(hwnd, tray, false);
+                overlay::refresh();
+                ui::refresh();
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_TRIM => {
             // Start-up, and the app window once it has closed, leave a lot
             // of memory touched that is not needed again; hand it back to
@@ -444,11 +565,15 @@ pub fn run(shared: Arc<Shared>, open: Option<Page>) {
         let class = w!("FeatherclipTray");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
-        let tray = TRAY.get_or_init(|| Tray {
-            shared: shared.clone(),
-            icon_idle: make_icon(false),
-            icon_recording: make_icon(true),
-            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+        let tray = TRAY.get_or_init(|| {
+            let or_disc = |icon: isize| if icon != 0 { icon } else { make_icon(false) };
+            Tray {
+                shared: shared.clone(),
+                icon_idle: or_disc(feather_icon(GetSystemMetrics(SM_CXSMICON))),
+                icon_recording: make_icon(true),
+                icon_window: or_disc(feather_icon(GetSystemMetrics(SM_CXICON))),
+                taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            }
         });
         let hwnd = match CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Featherclip"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(instance), None) {
             Ok(hwnd) => hwnd,

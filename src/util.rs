@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -129,18 +129,32 @@ pub fn timestamp() -> String {
     )
 }
 
-/// (working set, private bytes) of this process.
-pub fn memory_usage() -> (usize, usize) {
+/// How much memory this process is using, three ways.
+pub struct Memory {
+    /// Everything of ours that is in RAM, including Windows' own code that
+    /// other programs share with us.
+    pub working_set: usize,
+    /// The part of that which is ours alone. This is the "Memory" column of
+    /// Task Manager, so it is the figure the app shows.
+    pub in_use: usize,
+    /// Memory promised to us whether or not it is in RAM ("Commit size").
+    pub committed: usize,
+}
+
+pub fn memory_usage() -> Memory {
     unsafe {
-        let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
-        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        pmc.cb = size;
-        let _ = GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
-            size,
-        );
-        (pmc.WorkingSetSize, pmc.PrivateUsage)
+        // The newer, longer form adds the private working set. A Windows
+        // that does not know it turns the size down and gets the older one,
+        // which is the same structure cut short.
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX2::default();
+        for size in [std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>(), std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>()] {
+            pmc = PROCESS_MEMORY_COUNTERS_EX2 { cb: size as u32, ..Default::default() };
+            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size as u32).is_ok() {
+                break;
+            }
+        }
+        let in_use = if pmc.PrivateWorkingSetSize > 0 { pmc.PrivateWorkingSetSize } else { pmc.WorkingSetSize };
+        Memory { working_set: pmc.WorkingSetSize, in_use, committed: pmc.PrivateUsage }
     }
 }
 

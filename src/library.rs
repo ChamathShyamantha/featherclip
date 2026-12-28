@@ -168,6 +168,15 @@ pub fn open(path: &Path) {
     }
 }
 
+/// Opens a web address in the user's own browser. Featherclip itself never
+/// goes online: this hands the address to Windows and nothing else.
+pub fn open_link(address: &str) {
+    let target = wide(address);
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
 /// Opens the folder holding `path` with the file selected.
 pub fn reveal(path: &Path) {
     let args = wide(&format!("/select,\"{}\"", path.display()));

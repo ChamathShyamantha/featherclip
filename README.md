@@ -2,7 +2,7 @@
 
 A featherweight game clipper and screen recorder for Windows, written in Rust.
 
-![The Featherclip window: a round vessel of liquid showing 21 of 30 seconds buffered, beside buttons to save a clip and start a recording](docs/window.png)
+![The Featherclip window: a round vessel of liquid showing 21 of 30 seconds buffered, with switches for instant replay and the floating widget under it, beside buttons to save a clip and start a recording](docs/window.png)
 
 Featherclip sits in the system tray and keeps the last 30 seconds of your screen
 in memory as already-compressed video. Press a hotkey and those seconds are
@@ -10,12 +10,15 @@ written to an MP4. Press another to record for as long as you like.
 
 It is built around one goal: **use as little RAM as possible.**
 
-- One 600 KB executable. No installer, no runtime, no ffmpeg, no bundled browser.
+- One 700 KB executable. No installer, no runtime, no ffmpeg, no bundled browser.
 - The only dependencies are the `windows` crates (bindings to the Windows API).
 - Frames never leave the GPU: capture, colour conversion, scaling and H.264
   encoding all happen on the graphics card.
-- The replay buffer stores *encoded* video in a fixed-size ring, so its memory
-  use has a hard ceiling that you choose.
+- The replay buffer stores *encoded* video and takes only what that video
+  weighs: a few megabytes on a quiet screen, more in a busy game, and never
+  more than a ceiling that you choose.
+- Instant replay has an off switch. With it off nothing is captured or encoded
+  until you record, and Featherclip idles at a few megabytes.
 - The window is drawn with Direct2D, not a web view, and exists only while it
   is open. Close it and the recorder carries on in the tray at the same size
   as before.
@@ -49,6 +52,9 @@ The exe is not code-signed, so the first time you run it Windows may show
   seconds fit under a 10 MB upload limit.
 - **The widget never appears in your clips.** Windows is told to leave it out
   of every screen capture, including Featherclip's own.
+- **You can switch the parts you do not use off, from the front page.** Not
+  everyone wants clipping, and not everyone wants a widget: each has a switch
+  under the vessel and in the tray menu, and each acts at once.
 - **No account, no ads, nothing sent anywhere.** It never injects anything
   into a game either: it reads the finished picture from Windows.
 
@@ -60,18 +66,32 @@ second time opens the window of the copy that is already running.
 
 - **Replay** has the vessel, a button to save the buffer (or only the last few
   seconds of it), a button to start and stop a recording, and the newest file
-  with buttons to play it, copy it or show it in its folder.
+  with buttons to play it, copy it or show it in its folder. Under the vessel
+  are two switches, *Instant replay* and *Floating widget*, and the amount of
+  memory Featherclip is using, counted the way Task Manager counts it.
 - **Clips** lists everything in the clips folder, newest first, with length,
   size and age. Each row can be played, copied, shown in its folder or moved
   to the Recycle Bin.
-- **Settings** covers quality, frame rate, picture size, replay length, sound,
-  the mouse pointer, the widget, notifications, starting with Windows, the two
-  shortcuts and the clips folder. Changes that only affect behaviour apply at
+- **Settings** covers quality, frame rate, picture size, replay length, instant
+  replay, sound, the mouse pointer, the widget, notifications, starting with
+  Windows, the two shortcuts and the clips folder. It also says who makes
+  Featherclip, with a link that opens in your browser. Changes that only affect behaviour apply at
   once; changes to the picture restart capture, and the window says which it
   will be before you save.
 
 Everything works from the keyboard as well: Tab moves between controls, Enter
 or Space presses one, Esc closes the window.
+
+## Instant replay, on or off
+
+Instant replay is the clipping half of Featherclip: it captures all the time
+so that the last 30 seconds are there when something happens. If you only
+ever record, switch it off, on the Replay page, in the tray menu or in
+Settings. Featherclip then lets go of the screen, the encoder, the sound
+device and the replay buffer, and does nothing at all until you start a
+recording. Capture wakes up for the recording (about a tenth of a second on
+the test machine) and goes back to sleep when it stops. Switching instant
+replay back on starts the buffer filling from empty.
 
 ## The widget
 
@@ -81,7 +101,8 @@ A small pill that floats above other windows. It shows how many seconds are
 buffered, or how long the recording has been running, and confirms each save.
 Point at it and three buttons slide out: save a clip, start or stop a
 recording, open the window. Drag it anywhere; it remembers where you left it.
-It can be switched off in Settings.
+It can be switched off on the Replay page, in the tray menu or in Settings.
+With instant replay off it reads "Ready" and offers recording only.
 
 ## Hotkeys
 
@@ -94,50 +115,66 @@ Clips and recordings go to `Videos\Featherclip`, named after the program that
 was in the foreground, for example `nightfall clip 2026-12-28 21-04-11.mp4`.
 
 Both shortcuts can be changed in Settings. Right-click the tray icon for a menu
-with the same actions, the clips folder, the log and the current memory use.
-The icon turns red while a recording is running.
+with the same actions, the switches for instant replay and the widget, the
+clips folder, the log and the current memory use. The icon turns red while a
+recording is running.
 
 ## Memory and CPU
 
-Measured on Windows 11 with an RTX 3060 Ti, capturing 1920x1080 at 60 fps with
-the default settings, while a video was playing on the screen (so the replay
-buffer was full):
+"Memory" below is the figure Task Manager shows in its Memory column (the
+private working set). Featherclip shows the same figure under the vessel and
+in the tray menu, so the two can be checked against each other.
 
-| | |
+Measured with 0.2.2 on Windows 11 with an RTX 3060 Ti, capturing 1920x1080 at
+60 fps with the default settings, with an editor and a browser on the screen:
+
+| | Memory |
 | --- | --- |
-| Executable | 0.6 MB |
-| In the tray, widget on | about 55 MB |
-| In the tray, widget off | about 50 MB |
-| With the window open | about 80 MB |
-| After the window is closed again | back to the tray figure |
-| Replay buffer, worst case | 30 MB (8000 kbit/s x 30 s) |
-| Committed memory | about 155 MB in the tray (147 MB without the widget), about 180 MB with the window open |
-| CPU per captured frame | 1 - 3 ms |
+| Executable | 0.7 MB |
+| Instant replay off, in the tray | 2 - 5 MB |
+| Instant replay off, window open | 9 - 13 MB |
+| Recording, with instant replay off | 36 MB |
+| Instant replay on, in the tray, widget off | 19 - 21 MB once settled, 37 MB in the first seconds |
+| Instant replay on, window open, widget off | 17 - 20 MB once settled, 46 MB just after it opens |
+| Instant replay on, window open, widget on | 27 - 28 MB once settled |
+| Instant replay on, never trimmed | 33 - 45 MB |
+| The replay buffer, part of the rows above | 2 - 8 MB on that screen, at most 36 MB |
+| CPU per captured frame | about 3 ms |
 | CPU to draw the window | under 1 ms per frame of the vessel's ripple, 30 times a second, and only while the window is in front |
-
-The first four rows are working set (what Task Manager shows as memory), and
-about 30 MB of each is the replay buffer itself. On a quiet desktop the buffer
-holds far less, and every one of those rows drops by roughly 15 to 20 MB.
 
 Some notes on reading these numbers honestly:
 
-- **The replay buffer is the part you control.** It needs about
-  `bitrate x seconds / 8` bytes once the picture is busy enough to use the full
-  bitrate, which a game will be. Halve the bitrate or the length and the buffer
-  halves. A quiet desktop uses a fraction of it.
+- **None of this was measured in a game.** A still desktop compresses to a
+  fraction of the bitrate; a busy game uses most of it. The buffer then holds
+  about `bitrate x seconds / 8` bytes: 30 MB at the default 8000 kbit/s and 30
+  seconds, 120 MB at the Max quality setting. Add that to the rows above in
+  place of the 2 - 8 MB. Halve the bitrate or the length and it halves.
+- **Settled and never trimmed.** A few seconds after it starts, after its
+  window closes and after each save, the tray app asks Windows to take back
+  the memory it is not using, and it stays near the settled figure from then
+  on. The "never trimmed" row is the self-test (`--test-clip`), which does not
+  do that: 45 MB after a minute, 33 MB for the rest of an eight-minute run at
+  the Max quality setting.
+- **Memory follows the buffer, not its ceiling.** Up to 0.2.1 the buffer was
+  one block of its full size, and Windows counted it page by page as the write
+  position moved through it. Memory crept up to the ceiling whatever was on
+  the screen (to about 150 MB within six minutes at Max quality), and the
+  window reported the whole working set, a larger number than Task Manager's.
+  Both are fixed in 0.2.2.
 - **Committed memory is mostly the graphics driver.** Any program that creates
-  a Direct3D device and a hardware encoder loads the vendor's driver components
-  into its own process, and no amount of application code can remove them. On
-  the test machine 36 MB of it is the reserved replay buffer and most of the
-  rest is the driver.
+  a Direct3D device and a hardware encoder loads the vendor's driver
+  components into its own process. Committed memory is 110 - 135 MB while
+  capturing (about 180 MB with the window open) and 16 MB with instant replay
+  off and the window closed.
 - **CPU scales with how often the screen changes.** Frames that did not change
-  are not encoded at all, so an idle desktop costs close to nothing. At a
-  steady 60 fps expect roughly 10 - 20 % of a single core.
+  are not encoded at all, so an idle desktop costs close to nothing, and with
+  instant replay off nothing is captured at all. At a steady 60 fps expect
+  roughly 10 - 20 % of a single core.
 - **The window costs nothing when it is closed.** Everything it draws with is
   created when it opens and freed when it closes. The widget is drawn on the
-  CPU, redraws once a second, and adds about 10 MB of committed memory.
-- The software encoder fallback is far heavier (about 140 MB and 19 ms of CPU
-  per 1080p frame). It exists so the app still works without a hardware
+  CPU and redraws once a second.
+- The software encoder fallback is far heavier in memory and in CPU (about
+  19 ms per 1080p frame). It exists so the app still works without a hardware
   encoder, not because it is a good idea.
 
 ## Settings
@@ -152,6 +189,7 @@ the app afterwards.
 | `fps` | `60` | Frames per second to capture |
 | `bitrate_kbps` | `8000` | Video bitrate |
 | `clip_seconds` | `30` | How far back the clip hotkey reaches |
+| `replay` | `true` | Instant replay. `false` = capture only runs while you record |
 | `height` | `0` | Output height (for example `720`); `0` keeps the monitor's resolution |
 | `monitor` | `0` | `0` = primary, `1` = first, `2` = second, ... |
 | `audio` | `true` | Record what you hear |
@@ -165,8 +203,9 @@ the app afterwards.
 | `hotkey_record` | `Ctrl+Shift+F10` | Record hotkey |
 | `encoder` | `auto` | `auto` = GPU encoder, `software` = CPU fallback |
 
-To use the least memory: lower `bitrate_kbps`, shorten `clip_seconds`, or set
-`height = 720`.
+To use the least memory: switch instant replay off if you only record. If
+you clip, lower `bitrate_kbps` or shorten `clip_seconds`; both shrink what a
+full buffer can hold.
 
 *Start with Windows* in Settings adds Featherclip to your sign-in programs. It
 then starts with `--tray`, which keeps the window closed.
@@ -188,9 +227,12 @@ WASAPI loopback ─────────────────────�
 - **Encoding** uses the Media Foundation hardware H.264 encoder for whichever
   GPU drives the monitor, set up for low latency, no B-frames and a keyframe
   every two seconds.
-- **The ring buffer** holds encoded packets in one fixed allocation and evicts
-  the oldest by size and by age. Saving a clip copies out everything from the
-  first keyframe inside the window.
+- **The replay buffer** holds encoded packets end to end in 1 MB blocks. A
+  block is taken when the newest packet needs room and given back to Windows
+  as soon as the last packet in it has aged out, so the buffer's memory
+  follows the video it holds rather than the most it may hold. The oldest
+  packets go first, by size and by age. Saving a clip copies out everything
+  from the first keyframe inside the window.
 - **The MP4 writer** is hand-written (about 600 lines). Clips are written with
   the index first so they start playing instantly when shared; recordings are
   streamed to disk and get their index when they stop.
@@ -201,6 +243,7 @@ The source is small enough to read in one sitting:
 
 | File | Purpose |
 | --- | --- |
+| `build.rs` | Puts the icon and the file details into the exe |
 | `src/main.rs` | Start-up, single-instance check, threads |
 | `src/capture.rs` | Desktop Duplication, cursor, colour conversion |
 | `src/encoder.rs` | H.264 encoder (hardware, with software fallback) |
@@ -248,10 +291,15 @@ icon, widget buttons). A few hidden flags help with development:
 - `featherclip.exe --ui-shot <folder>` draws every page of the window and
   every state of the widget to PNG files with sample data, without opening
   anything. The pictures in this file were made that way.
+- `featherclip.exe --icon assets\featherclip.ico` draws the icon the exe
+  carries. Run it and build again if the feather changes.
+- `featherclip.exe --dev` runs a build beside the copy you use every day.
+  Give it its own folder, so it has its own settings, and its own shortcuts.
 
 Other programs can trigger the tray commands by posting `WM_COMMAND` to the
 window with class `FeatherclipTray`: `100` saves a clip, `101` starts or stops
-a recording, `106` opens the window.
+a recording, `106` opens the window, `107` switches instant replay and `108`
+the widget.
 
 ### Microsoft Store package
 
@@ -303,6 +351,10 @@ The same exe runs both ways. Installed as a package it differs in two places:
 - Protected video (DRM) and the secure desktop (UAC prompts, lock screen)
   cannot be captured.
 - Clips larger than 4 GB are refused.
+- Each time capture starts again (instant replay switched on, or a recording
+  started while it is off) the process is left holding about four more
+  handles. They appear to belong to the graphics driver's encoder. Memory does
+  not grow with them, and they go when Featherclip is restarted.
 
 ## Roadmap
 
@@ -312,6 +364,11 @@ The same exe runs both ways. Installed as a package it differs in two places:
 - Thumbnails in the clip list
 - Window capture
 - HEVC / AV1
+
+## Made by
+
+[Psy Labs](https://www.chamathshyamantha.online/). The same link is on the
+Settings page of the app.
 
 ## License
 

@@ -24,7 +24,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app::{Saved, Shared};
+use crate::app::{Saved, Shared, IDLE};
 use crate::config::{parse_hotkey, Config};
 use crate::gfx::*;
 use crate::library::{self, fmt_age, fmt_clock, fmt_length, fmt_size, Clip, DurationCache};
@@ -36,7 +36,7 @@ const WIDTH: f32 = 980.0;
 const HEIGHT: f32 = 640.0;
 const BAR: f32 = 70.0;
 /// Where the vessel sits on the Replay page: centre x, centre y, radius.
-const VESSEL_AT: (f32, f32, f32) = (236.0, 318.0, 150.0);
+const VESSEL_AT: (f32, f32, f32) = (236.0, 296.0, 150.0);
 const VESSEL: Rect = rect(VESSEL_AT.0 - VESSEL_AT.2, VESSEL_AT.1 - VESSEL_AT.2, 2.0 * VESSEL_AT.2, 2.0 * VESSEL_AT.2);
 const TIMER_ANIMATE: usize = 1;
 const TIMER_TICK: usize = 2;
@@ -56,6 +56,9 @@ const SAVE: u32 = 0x300;
 const SAVE_SHORT: u32 = 0x310;
 const RECORD: u32 = 0x320;
 const LATEST: u32 = 0x330;
+const QUICK_REPLAY: u32 = 0x340;
+const QUICK_WIDGET: u32 = 0x350;
+const REPLAY_ON: u32 = 0x360;
 const OPEN_FOLDER: u32 = 0x400;
 const SET_QUALITY: u32 = 0x500;
 const SET_FPS: u32 = 0x520;
@@ -68,6 +71,13 @@ const SET_FOLDER: u32 = 0x5D0;
 const SET_APPLY: u32 = 0x5E0;
 const SET_DISCARD: u32 = 0x5E1;
 const SET_LOG: u32 = 0x5E2;
+const SET_SITE: u32 = 0x5E3;
+
+/// Who makes Featherclip, and where to find them.
+const MAKER: &str = "Psy Labs";
+const MAKER_SITE: &str = "https://www.chamathshyamantha.online/";
+/// The address as the button shows it, so it is plain where the link goes.
+const MAKER_SITE_LABEL: &str = "chamathshyamantha.online";
 const ROW: u32 = 0x1_0000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -87,6 +97,14 @@ struct Snapshot {
     picture: String,
     memory: usize,
     buffer_bytes: usize,
+    /// Instant replay is switched on.
+    replay: bool,
+    /// Nothing is being captured, and that is as asked.
+    quiet: bool,
+    /// A recording has been asked for and capture is waking up for it.
+    pending: bool,
+    /// The floating widget is switched on.
+    widget: bool,
 }
 
 /// Things that have to happen after the frame, once nothing is borrowed:
@@ -101,6 +119,8 @@ enum After {
     Copy(PathBuf),
     Recycle(PathBuf),
     OpenPath(PathBuf),
+    /// Opens a web page in the user's browser.
+    OpenLink(&'static str),
     Autostart(bool),
 }
 
@@ -302,7 +322,18 @@ impl Ui {
                 }
             }
         };
-        self.snap = Snapshot { buffered, recording: shared.recording_seconds(), capturing: params.is_some(), picture, memory: memory_usage().0, buffer_bytes };
+        self.snap = Snapshot {
+            buffered,
+            recording: shared.recording_seconds(),
+            capturing: params.is_some(),
+            quiet: params.is_none() && picture == IDLE,
+            picture,
+            memory: memory_usage().in_use,
+            buffer_bytes,
+            replay: shared.replay(),
+            pending: shared.recording_pending(),
+            widget: shared.live.read().unwrap().overlay,
+        };
         if now() - self.clips_at > 2 * SEC {
             self.reload_clips();
         }
@@ -364,7 +395,13 @@ impl Ui {
         if t.focused {
             self.focus_ring(p, r, r.h / 2.0);
         }
-        if t.hot {
+        self.hint(id, t.hot, tip, r);
+        t.clicked
+    }
+
+    /// Shows `tip` once the pointer has rested on control `id` for a moment.
+    fn hint(&mut self, id: u32, hot: bool, tip: &str, r: Rect) {
+        if hot {
             let time = now();
             if self.hover.0 != id {
                 self.hover = (id, time);
@@ -377,7 +414,6 @@ impl Ui {
         } else if self.hover.0 == id {
             self.hover = (0, 0);
         }
-        t.clicked
     }
 
     /// A row of choices with a drop of glass that slides to the chosen one,
@@ -424,10 +460,34 @@ impl Ui {
 
     fn toggle(&mut self, p: &Painter, id: u32, r: Rect, on: bool) -> bool {
         let t = self.touch(id, r);
+        self.toggle_art(p, id, r, on, t.glow);
+        if t.focused {
+            self.focus_ring(p, r, r.h / 2.0);
+        }
+        t.clicked
+    }
+
+    /// An on/off switch with its name beside it, for the ones that act the
+    /// moment they are clicked. The whole pill is the target.
+    fn switch(&mut self, p: &Painter, id: u32, r: Rect, label: &str, on: bool, tip: &str) -> bool {
+        let t = self.touch(id, r);
+        let lit = self.ease(key(id, 5), on as u8 as f32, 14.0);
+        let body = r.inset(t.press * 1.5);
+        p.glass(body, body.h / 2.0, 0.9 + 1.2 * t.glow);
+        p.text(label, rect(body.x + 20.0, body.y, body.w - 86.0, body.h), LABEL, FOAM.a(0.60 + 0.34 * lit), Align::Left);
+        self.toggle_art(p, id, rect(body.right() - 13.0 - 46.0, body.cy() - 13.0, 46.0, 26.0), on, t.glow);
+        if t.focused {
+            self.focus_ring(p, r, r.h / 2.0);
+        }
+        self.hint(id, t.hot, tip, r);
+        t.clicked
+    }
+
+    fn toggle_art(&mut self, p: &Painter, id: u32, r: Rect, on: bool, glow: f32) {
         let lead = self.ease(key(id, 3), on as u8 as f32, 26.0);
         let trail = self.ease(key(id, 4), on as u8 as f32, 12.0);
         let radius = r.h / 2.0;
-        p.round(r, radius, FOAM.a(0.10 + 0.05 * t.glow));
+        p.round(r, radius, FOAM.a(0.10 + 0.05 * glow));
         let fill = lead.max(trail);
         if fill > 0.0 {
             p.round_grad(r, radius, AQUA.a(fill), PERI.a(fill), (0.0, 0.0), (1.0, 1.0));
@@ -437,10 +497,6 @@ impl Ui {
         let travel = r.w - 6.0 - knob;
         let thumb = rect(r.x + 3.0 + lead.min(trail) * travel, r.y + 3.0, (lead - trail).abs() * travel + knob, knob);
         p.round(thumb, knob / 2.0, FOAM);
-        if t.focused {
-            self.focus_ring(p, r, radius);
-        }
-        t.clicked
     }
 
     // -------------------------------------------------------------- frame
@@ -613,10 +669,12 @@ impl Ui {
         };
         let back = edge(&|x| swell * 0.8 * (x * 0.021 + t * 1.25 + 1.7).sin() + swell * 0.4 * (x * 0.043 - t * 0.8).sin() - 5.0);
         let front = edge(&|x| swell * (x * 0.017 - t * 1.5).sin() + swell * 0.35 * (x * 0.052 + t * 1.1).sin());
-        if let Some(back) = body(&back) {
+        // An empty vessel is empty: no film of liquid along the bottom.
+        let wet = self.level > 0.004;
+        if let Some(back) = body(&back).filter(|_| wet) {
             p.fill_path(&back, bottom.a(0.42));
         }
-        if let (Some(liquid), Some(brush)) = (body(&front), p.linear(&[(0.0, top), (1.0, bottom)], (cx, surface - 6.0), (cx, cy + r))) {
+        if let (Some(liquid), Some(brush)) = (body(&front).filter(|_| wet), p.linear(&[(0.0, top), (1.0, bottom)], (cx, surface - 6.0), (cx, cy + r))) {
             p.fill_path_with(&liquid, &brush);
         }
         // A bright line where the liquid meets the air (not along the glass).
@@ -638,7 +696,9 @@ impl Ui {
                 sink.EndFigure(D2D1_FIGURE_END_OPEN);
             }
         }) {
-            p.stroke_path(&line, FOAM.a(0.55), 1.2);
+            if wet {
+                p.stroke_path(&line, FOAM.a(0.55), 1.2);
+            }
         }
         // Depth at the bottom, daylight at the top.
         p.glow_in_circle((cx, cy, r), cx, cy + r * 1.15, r * 1.25, r * 0.85, ABYSS.a(0.50));
@@ -665,6 +725,8 @@ impl Ui {
         // on the liquid, so it stays legible at any level.
         let (big, caption) = match (self.snap.recording, self.snap.capturing) {
             (Some(seconds), _) => (fmt_clock(seconds), "recording".to_string()),
+            (None, _) if self.snap.pending => ("0:00".to_string(), "starting the recording".to_string()),
+            (None, _) if !self.snap.replay => ("Off".to_string(), "instant replay".to_string()),
             (None, true) => (fmt_clock(self.snap.buffered), if self.level > 0.97 { "ready to save".to_string() } else { "buffered so far".to_string() }),
             (None, false) => ("0:00".to_string(), "not capturing yet".to_string()),
         };
@@ -685,22 +747,49 @@ impl Ui {
         let capacity = self.shared.cfg.clip_seconds;
         let (cx, cy, r) = VESSEL_AT;
         self.vessel(p, warm);
-        let ok = self.snap.capturing;
-        p.text(&self.snap.picture, rect(cx - 210.0, cy + r + 26.0, 420.0, 22.0), text(14.0, 500), if ok { FOAM.a(0.88) } else { AMBER }, Align::Center);
-        let memory = format!("{} of memory in use, {} of it video", fmt_size(self.snap.memory as u64), fmt_size(self.snap.buffer_bytes as u64));
-        p.text(&memory, rect(cx - 210.0, cy + r + 50.0, 420.0, 20.0), SMALL, FOAM.a(0.56), Align::Center);
+        let calm = self.snap.capturing || self.snap.quiet;
+        p.text(&self.snap.picture, rect(cx - 210.0, cy + r + 22.0, 420.0, 22.0), text(14.0, 500), if calm { FOAM.a(0.88) } else { AMBER }, Align::Center);
+        // The figure Task Manager shows for Featherclip, so the two agree.
+        let memory = if self.snap.buffer_bytes > 0 {
+            format!("{} of memory in use, {} of it the replay buffer", fmt_size(self.snap.memory as u64), fmt_size(self.snap.buffer_bytes as u64))
+        } else {
+            format!("{} of memory in use", fmt_size(self.snap.memory as u64))
+        };
+        p.text(&memory, rect(cx - 210.0, cy + r + 45.0, 420.0, 20.0), SMALL, FOAM.a(0.56), Align::Center);
+
+        // The two things people most want to switch off, one click from
+        // the front page. Both act at once.
+        let y = cy + r + 88.0;
+        let (replay, widget) = (self.snap.replay, self.snap.widget);
+        let tip = format!("Keeps the last {} ready to save as a clip. Off, nothing is captured until you record", fmt_length(capacity as f64));
+        if self.switch(p, QUICK_REPLAY, rect(cx - 210.0, y, 204.0, 46.0), "Instant replay", replay, &tip) {
+            self.after.push(After::Command(Command::SetReplay(!replay)));
+        }
+        if self.switch(p, QUICK_WIDGET, rect(cx + 6.0, y, 204.0, 46.0), "Floating widget", widget, "The small pill that floats over your game. It never shows up in clips") {
+            self.after.push(After::Command(Command::SetWidget(!widget)));
+        }
 
         // Save a clip.
         let card = rect(476.0, 90.0, 472.0, 224.0);
         p.glass(card, 26.0, 1.0);
         let inner = rect(card.x + 26.0, card.y, card.w - 52.0, card.h);
-        p.text("Save what just happened", rect(inner.x, card.y + 20.0, inner.w, 32.0), TITLE, FOAM, Align::Left);
-        p.text(&format!("The last {} go to your clips folder as an MP4.", fmt_length(capacity as f64)), rect(inner.x, card.y + 54.0, inner.w, 22.0), BODY, FOAM.a(0.62), Align::Left);
-        if self.button(p, SAVE, rect(inner.x, card.y + 92.0, inner.w, 56.0), &format!("Save the last {}", fmt_length(capacity as f64)), Kind::Primary, Some(&live.hotkey_clip)) {
-            self.after.push(After::Command(Command::SaveClip(None)));
-        }
         let mut shorter: Vec<u32> = [10, 15, 30, 60, 120].into_iter().filter(|s| *s < capacity).collect();
         shorter.drain(..shorter.len().saturating_sub(3));
+        if !replay {
+            p.text("Instant replay is off", rect(inner.x, card.y + 20.0, inner.w, 32.0), TITLE, FOAM, Align::Left);
+            p.text("Nothing is captured until you record, so Featherclip sits idle.", rect(inner.x, card.y + 54.0, inner.w, 22.0), BODY, FOAM.a(0.62), Align::Left);
+            if self.button(p, REPLAY_ON, rect(inner.x, card.y + 92.0, inner.w, 56.0), "Turn on instant replay", Kind::Primary, None) {
+                self.after.push(After::Command(Command::SetReplay(true)));
+            }
+            p.text(&format!("Then {} saves the last {} at any moment.", live.hotkey_clip, fmt_length(capacity as f64)), rect(inner.x, card.y + 166.0, inner.w, 34.0), BODY, FOAM.a(0.62), Align::Left);
+            shorter.clear();
+        } else {
+            p.text("Save what just happened", rect(inner.x, card.y + 20.0, inner.w, 32.0), TITLE, FOAM, Align::Left);
+            p.text(&format!("The last {} go to your clips folder as an MP4.", fmt_length(capacity as f64)), rect(inner.x, card.y + 54.0, inner.w, 22.0), BODY, FOAM.a(0.62), Align::Left);
+            if self.button(p, SAVE, rect(inner.x, card.y + 92.0, inner.w, 56.0), &format!("Save the last {}", fmt_length(capacity as f64)), Kind::Primary, Some(&live.hotkey_clip)) {
+                self.after.push(After::Command(Command::SaveClip(None)));
+            }
+        }
         if !shorter.is_empty() {
             p.text("Or only the last", rect(inner.x, card.y + 166.0, 118.0, 34.0), BODY, FOAM.a(0.62), Align::Left);
             let mut x = inner.x + 116.0;
@@ -720,6 +809,7 @@ impl Ui {
         p.text("Written straight to disk, so length costs no memory.", rect(inner.x, card.y + 46.0, inner.w, 22.0), BODY, FOAM.a(0.62), Align::Left);
         let clicked = match self.snap.recording {
             Some(seconds) => self.button(p, RECORD, rect(inner.x, card.y + 84.0, inner.w, 48.0), "Stop recording", Kind::Stop, Some(&fmt_clock(seconds))),
+            None if self.snap.pending => self.button(p, RECORD, rect(inner.x, card.y + 84.0, inner.w, 48.0), "Starting the recording", Kind::Glass, None) && false,
             None => self.button(p, RECORD, rect(inner.x, card.y + 84.0, inner.w, 48.0), "Start recording", Kind::Glass, Some(&live.hotkey_record)),
         };
         if clicked {
@@ -876,7 +966,11 @@ impl Ui {
         let rate = (self.draft.bitrate_kbps + if self.draft.audio { self.draft.audio_bitrate() / 1000 } else { 0 }) as f64 * 1000.0 / 8.0;
         let buffer = (self.draft.video_ring_bytes() + self.draft.audio_ring_bytes()) as u64;
         let lines = [
-            format!("The replay buffer can take up to {} of memory.", fmt_size(buffer)),
+            if self.draft.replay {
+                format!("The replay buffer takes at most {} of memory.", fmt_size(buffer))
+            } else {
+                "Instant replay is off, so no replay buffer is kept.".to_string()
+            },
             format!("A full clip is about {}.", fmt_size((rate * self.draft.clip_seconds as f64) as u64)),
             format!("About {} fits under a 10 MB upload limit.", fmt_length((10.0 * 1024.0 * 1024.0 / rate).floor().max(1.0))),
         ];
@@ -918,7 +1012,8 @@ impl Ui {
         // Sound and behaviour.
         let card = rect(498.0, 84.0, 454.0, 318.0);
         p.glass(card, 26.0, 1.0);
-        let rows: [(&str, bool); 6] = [
+        let rows: [(&str, bool); 7] = [
+            ("Instant replay, the last moments ready to clip", self.draft.replay),
             ("Record what you hear", self.draft.audio),
             ("Show the mouse pointer in clips", self.draft.cursor),
             ("Floating widget, never shown in clips", self.draft.overlay),
@@ -927,15 +1022,16 @@ impl Ui {
             ("Start with Windows", self.autostart),
         ];
         for (i, (name, on)) in rows.iter().enumerate() {
-            let y = card.y + 16.0 + i as f32 * 48.0;
+            let y = card.y + 13.0 + i as f32 * 42.0;
             p.text(name, rect(card.x + 24.0, y, card.w - 110.0, 38.0), LABEL, FOAM.a(0.90), Align::Left);
             if self.toggle(p, SET_TOGGLE + i as u32, rect(card.right() - 24.0 - 48.0, y + 6.0, 48.0, 26.0), *on) {
                 match i {
-                    0 => self.draft.audio = !on,
-                    1 => self.draft.cursor = !on,
-                    2 => self.draft.overlay = !on,
-                    3 => self.draft.sound = !on,
-                    4 => self.draft.notify = !on,
+                    0 => self.draft.replay = !on,
+                    1 => self.draft.audio = !on,
+                    2 => self.draft.cursor = !on,
+                    3 => self.draft.overlay = !on,
+                    4 => self.draft.sound = !on,
+                    5 => self.draft.notify = !on,
                     _ => self.after.push(After::Autostart(!on)),
                 }
             }
@@ -972,8 +1068,12 @@ impl Ui {
             p.text(concat!("Featherclip ", env!("CARGO_PKG_VERSION")), rect(card.x + 24.0, card.y + 18.0, card.w - 48.0, 28.0), HEADING, FOAM, Align::Left);
             p.text("No account, no ads, nothing sent anywhere.", rect(card.x + 24.0, card.y + 52.0, card.w - 48.0, 22.0), BODY, FOAM.a(0.86), Align::Left);
             p.text("Settings are kept in featherclip.ini on this PC.", rect(card.x + 24.0, card.y + 74.0, card.w - 48.0, 22.0), BODY, FOAM.a(0.60), Align::Left);
+            p.text(&format!("Made by {MAKER}."), rect(card.x + 24.0, card.y + 96.0, card.w - 48.0, 22.0), BODY, FOAM.a(0.60), Align::Left);
             if self.button(p, SET_LOG, rect(card.x + 24.0, card.bottom() - 62.0, 130.0, 40.0), "Show log", Kind::Glass, None) {
                 self.after.push(After::OpenPath(data_dir().join("featherclip.log")));
+            }
+            if self.button(p, SET_SITE, rect(card.x + 166.0, card.bottom() - 62.0, card.w - 190.0, 40.0), MAKER_SITE_LABEL, Kind::Glass, None) {
+                self.after.push(After::OpenLink(MAKER_SITE));
             }
         }
     }
@@ -1251,6 +1351,7 @@ unsafe fn run(hwnd: HWND, after: After) {
             }
             library::open(&path);
         }
+        After::OpenLink(address) => library::open_link(address),
         After::Reveal(path) => library::reveal(&path),
         After::Copy(path) => {
             let ok = library::copy_file(hwnd, &path);
@@ -1328,7 +1429,14 @@ pub fn open(shared: &Arc<Shared>, page: Option<Page>) {
         let Ok(gfx) = Gfx::new() else { return };
         let instance: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
         let class = w!("FeatherclipWindow");
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: HICON(tray::app_icon(true) as *mut _),
+            ..Default::default()
+        };
         RegisterClassW(&wc);
         // A frame but no caption: Windows adds the shadow and round corners,
         // and has no title-bar buttons of its own to show through the glass.
@@ -1349,8 +1457,8 @@ pub fn open(shared: &Arc<Shared>, page: Option<Page>) {
         if DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_TRANSIENTWINDOW as *const _ as *const _, 4).is_ok() {
             ui.see_through = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }).is_ok();
         }
-        for size in [ICON_SMALL, ICON_BIG] {
-            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(tray::app_icon())));
+        for (size, large) in [(ICON_SMALL, false), (ICON_BIG, true)] {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(tray::app_icon(large))));
         }
 
         let (w, h) = ((WIDTH * ui.scale) as i32, (HEIGHT * ui.scale) as i32);
@@ -1390,6 +1498,16 @@ pub fn settings_applied() {
     });
 }
 
+/// Called when one setting was changed from outside the Settings page (a
+/// switch on the Replay page, the tray menu): the form follows it and
+/// keeps whatever else was being edited.
+pub fn quick_setting(change: impl FnOnce(&mut Config)) {
+    with(|ui| {
+        change(&mut ui.draft);
+        unsafe { ui.invalidate() };
+    });
+}
+
 /// Shows a short message at the bottom of the window.
 pub fn note(ok: bool, text: &str) {
     with(|ui| {
@@ -1414,9 +1532,9 @@ pub fn is_binding() -> bool {
 
 // -------------------------------------------------------------- screenshots
 
-/// Draws into an off-screen bitmap and writes it as a PNG. `width` and
-/// `height` are in the units `draw` works in; the file is `scale` times that.
-unsafe fn render_png(gfx: &Rc<Gfx>, wic: &IWICImagingFactory, file: &Path, width: f32, height: f32, scale: f32, draw: &mut dyn FnMut(&Painter)) -> windows::core::Result<()> {
+/// Draws into an off-screen bitmap. `width` and `height` are in the units
+/// `draw` works in; the bitmap is `scale` times that.
+unsafe fn render_bitmap(gfx: &Rc<Gfx>, wic: &IWICImagingFactory, width: f32, height: f32, scale: f32, draw: &mut dyn FnMut(&Painter)) -> windows::core::Result<(IWICBitmap, u32, u32)> {
     let (w, h) = ((width * scale).round() as u32, (height * scale).round() as u32);
     let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
     let rt = gfx.d2d.CreateWicBitmapRenderTarget(&bitmap, &Gfx::target_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE, 96.0 * scale))?;
@@ -1424,7 +1542,12 @@ unsafe fn render_png(gfx: &Rc<Gfx>, wic: &IWICImagingFactory, file: &Path, width
     p.rt.BeginDraw();
     draw(&p);
     p.rt.EndDraw(None, None)?;
-    drop(p);
+    Ok((bitmap, w, h))
+}
+
+/// The same, written as a PNG file.
+unsafe fn render_png(gfx: &Rc<Gfx>, wic: &IWICImagingFactory, file: &Path, width: f32, height: f32, scale: f32, draw: &mut dyn FnMut(&Painter)) -> windows::core::Result<()> {
+    let (bitmap, w, h) = render_bitmap(gfx, wic, width, height, scale, draw)?;
     let path = wide(&file.to_string_lossy());
     let stream = wic.CreateStream()?;
     stream.InitializeFromFilename(PCWSTR(path.as_ptr()), GENERIC_WRITE.0)?;
@@ -1440,6 +1563,78 @@ unsafe fn render_png(gfx: &Rc<Gfx>, wic: &IWICImagingFactory, file: &Path, width
     frame.WriteSource(&bitmap, std::ptr::null())?;
     frame.Commit()?;
     encoder.Commit()
+}
+
+/// Developer tool: writes the icon the exe carries (assets\featherclip.ico,
+/// which build.rs puts into it). `featherclip.exe --icon <file>`.
+pub fn icon_file(file: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let gfx = Gfx::new()?;
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let failed = |_| windows::core::Error::from(E_FAIL);
+        let mut images: Vec<(u32, Vec<u8>)> = Vec::new();
+        for size in [16u32, 20, 24, 32, 40, 48, 64, 256] {
+            let n = size as f32;
+            let mut draw = |p: &Painter| {
+                p.clear(ABYSS.a(0.0));
+                app_tile(p, 0.0, 0.0, n);
+            };
+            if size == 256 {
+                // The big one is stored as a PNG, which every Windows that
+                // can run the app reads; as plain pixels it would add a
+                // quarter of a megabyte to the exe.
+                let png = file.with_extension("png");
+                render_png(&gfx, &wic, &png, n, n, 1.0, &mut draw)?;
+                images.push((size, std::fs::read(&png).map_err(failed)?));
+                let _ = std::fs::remove_file(&png);
+                continue;
+            }
+            let (bitmap, ..) = render_bitmap(&gfx, &wic, n, n, 1.0, &mut draw)?;
+            let lock = bitmap.Lock(&WICRect { X: 0, Y: 0, Width: size as i32, Height: size as i32 }, WICBitmapLockRead.0 as u32)?;
+            let stride = lock.GetStride()? as usize;
+            let (mut len, mut data) = (0u32, std::ptr::null_mut());
+            lock.GetDataPointer(&mut len, &mut data)?;
+            let pixels = std::slice::from_raw_parts(data, len as usize);
+            // A bitmap header that claims twice the height (picture, then
+            // mask), the rows bottom first, and a mask that the alpha
+            // channel makes redundant.
+            let mut image = Vec::new();
+            image.extend(40u32.to_le_bytes());
+            image.extend((size as i32).to_le_bytes());
+            image.extend((size as i32 * 2).to_le_bytes());
+            image.extend(1u16.to_le_bytes());
+            image.extend(32u16.to_le_bytes());
+            image.extend([0u8; 24]);
+            for y in (0..size as usize).rev() {
+                for x in 0..size as usize {
+                    let at = y * stride + x * 4;
+                    // Icons keep colour and transparency apart; the drawing has them multiplied together.
+                    let alpha = pixels[at + 3] as u32;
+                    let plain = |c: u8| if alpha == 0 { 0 } else { ((c as u32 * 255 + alpha / 2) / alpha).min(255) as u8 };
+                    image.extend([plain(pixels[at]), plain(pixels[at + 1]), plain(pixels[at + 2]), alpha as u8]);
+                }
+            }
+            image.extend(vec![0u8; size.div_ceil(32) as usize * 4 * size as usize]);
+            images.push((size, image));
+        }
+        let mut out = Vec::new();
+        out.extend([0u8, 0, 1, 0]);
+        out.extend((images.len() as u16).to_le_bytes());
+        let mut at = 6 + 16 * images.len();
+        for (size, image) in &images {
+            // A size of 0 stands for 256.
+            out.extend([*size as u8, *size as u8, 0, 0]);
+            out.extend(1u16.to_le_bytes());
+            out.extend(32u16.to_le_bytes());
+            out.extend((image.len() as u32).to_le_bytes());
+            out.extend((at as u32).to_le_bytes());
+            at += image.len();
+        }
+        for (_, image) in &images {
+            out.extend(image);
+        }
+        std::fs::write(file, out).map_err(failed)
+    }
 }
 
 /// Developer tool: draws the icons a Microsoft Store package needs, named
@@ -1476,6 +1671,15 @@ pub fn store_art(dir: &Path) -> windows::core::Result<()> {
     }
 }
 
+/// The memory figures in the pictures below. No capture runs while the
+/// pictures are drawn, so these stand in for it, and they are kept on the
+/// high side of what the running app measures (see "Memory" in the README):
+/// the window open and nothing trimmed, plus a buffer filling at the rate of
+/// a busy game, which is also what the sample clips weigh.
+const DEMO_MEMORY: usize = 44 << 20;
+const DEMO_IDLE: usize = 12 << 20;
+const DEMO_RATE: f64 = 960_000.0;
+
 /// Developer tool: renders every page, and the widget, to PNG files without
 /// opening a window. `featherclip.exe --ui-shot <folder>`.
 pub fn screenshots(dir: &Path) -> windows::core::Result<()> {
@@ -1509,8 +1713,9 @@ pub fn screenshots(dir: &Path) -> windows::core::Result<()> {
                 sample("blockvale clip 2026-12-20 12-00-00", 27_000_000, 30.0, 700_000, false),
             ]
         };
-        let shots: [(&str, Page, f64, Option<f64>, bool, bool); 6] = [
+        let shots: [(&str, Page, f64, Option<f64>, bool, bool); 7] = [
             ("replay.png", Page::Replay, 21.0, None, true, false),
+            ("replay-off.png", Page::Replay, 0.0, None, false, false),
             ("replay-full.png", Page::Replay, 30.0, None, true, false),
             ("replay-recording.png", Page::Replay, 30.0, Some(134.0), true, false),
             ("clips.png", Page::Clips, 30.0, None, true, false),
@@ -1520,7 +1725,21 @@ pub fn screenshots(dir: &Path) -> windows::core::Result<()> {
         for (name, page, buffered, recording, capturing, changed) in shots {
             let mut ui = Ui::new(HWND::default(), shared.clone(), gfx.clone(), page);
             ui.demo = true;
-            ui.snap = Snapshot { buffered, recording, capturing, picture: "Capturing 1920 \u{00D7} 1080 at 60 fps".into(), memory: 21 << 20, buffer_bytes: (buffered * 250_000.0) as usize };
+            ui.snap = Snapshot {
+                buffered,
+                recording,
+                capturing,
+                picture: "Capturing 1920 \u{00D7} 1080 at 60 fps".into(),
+                memory: DEMO_MEMORY + (buffered * DEMO_RATE) as usize,
+                buffer_bytes: (buffered * DEMO_RATE) as usize,
+                replay: true,
+                quiet: false,
+                pending: false,
+                widget: true,
+            };
+            if name == "replay-off.png" {
+                ui.snap = Snapshot { picture: IDLE.into(), memory: DEMO_IDLE, replay: false, quiet: true, widget: true, ..Snapshot::default() };
+            }
             ui.clips = clips();
             ui.mouse = (700.0, 208.0);
             ui.inside = name == "replay.png";
@@ -1548,7 +1767,7 @@ pub fn screenshots(dir: &Path) -> windows::core::Result<()> {
             for (i, (recording, buffered, capturing, toast, open)) in states.into_iter().enumerate() {
                 let m = windows_numerics::Matrix3x2::translation(20.0, 6.0 + i as f32 * 54.0);
                 p.rt.SetTransform(&m);
-                overlay::paint(p, &overlay::Status { recording, buffered, capacity: 30.0, capturing }, toast, 0.0, open, if open > 0.0 { 1 } else { 0 }, i % 2 == 1);
+                overlay::paint(p, &overlay::Status { recording, buffered, capacity: 30.0, capturing, replay: true, pending: false }, toast, 0.0, open, if open > 0.0 { 1 } else { 0 }, i % 2 == 1);
             }
             p.rt.SetTransform(&windows_numerics::Matrix3x2::identity());
         })?;

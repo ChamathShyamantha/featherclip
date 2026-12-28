@@ -10,6 +10,9 @@ pub struct Config {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub clip_seconds: u32,
+    /// Instant replay: keep the last `clip_seconds` ready to save. When
+    /// off, nothing is captured until a recording starts.
+    pub replay: bool,
     /// Output height in pixels; 0 keeps the monitor's resolution.
     pub height: u32,
     /// 0 = primary monitor, 1.. = the Nth monitor.
@@ -43,9 +46,14 @@ impl Config {
 # Frames per second to capture.
 fps = {fps}
 
-# Video bitrate in kbit/s. Memory used by the replay buffer is roughly
-# bitrate x clip_seconds / 8  (8000 kbit/s x 30 s = about 30 MB).
+# Video bitrate in kbit/s. A full replay buffer holds at most about
+# bitrate x clip_seconds / 8  (8000 kbit/s x 30 s = about 30 MB); a quiet
+# screen needs far less.
 bitrate_kbps = {bitrate}
+
+# Instant replay: keep the last clip_seconds in memory, ready to save.
+# false = capture only runs while you record, which costs the least.
+replay = {replay}
 
 # How many seconds the \"save clip\" hotkey reaches back.
 clip_seconds = {seconds}
@@ -86,6 +94,7 @@ overlay_pos = {overlay_pos}
             fps = self.fps,
             bitrate = self.bitrate_kbps,
             seconds = self.clip_seconds,
+            replay = yes(self.replay),
             height = self.height,
             monitor = self.monitor,
             audio = yes(self.audio),
@@ -114,6 +123,7 @@ impl Default for Config {
             fps: 60,
             bitrate_kbps: 8000,
             clip_seconds: 30,
+            replay: true,
             height: 0,
             monitor: 0,
             audio: true,
@@ -172,6 +182,7 @@ impl Config {
                 "fps" => c.fps = num.unwrap_or(c.fps),
                 "bitrate_kbps" => c.bitrate_kbps = num.unwrap_or(c.bitrate_kbps),
                 "clip_seconds" => c.clip_seconds = num.unwrap_or(c.clip_seconds),
+                "replay" => c.replay = truthy(value),
                 "height" => c.height = num.unwrap_or(c.height),
                 "monitor" => c.monitor = num.unwrap_or(c.monitor),
                 "audio" => c.audio = truthy(value),
@@ -196,13 +207,13 @@ impl Config {
         c
     }
 
-    /// Bytes reserved for the video replay buffer.
+    /// The most the video replay buffer may hold, in bytes.
     pub fn video_ring_bytes(&self) -> usize {
         let per_sec = self.bitrate_kbps as usize * 1000 / 8;
         per_sec * self.clip_seconds as usize * 115 / 100 + (2 << 20)
     }
 
-    /// Bytes reserved for the audio replay buffer.
+    /// The most the audio replay buffer may hold, in bytes.
     pub fn audio_ring_bytes(&self) -> usize {
         self.audio_bitrate() as usize / 8 * (self.clip_seconds as usize + 8) + (64 << 10)
     }
@@ -276,6 +287,7 @@ mod tests {
             fps: 120,
             bitrate_kbps: 16000,
             clip_seconds: 120,
+            replay: false,
             height: 720,
             monitor: 2,
             audio: false,
@@ -296,6 +308,8 @@ mod tests {
     #[test]
     fn parses_overrides_and_clamps() {
         let c = Config::parse("fps = 999\nheight=720\naudio = no\noutput_dir = \"D:\\Clips\"\n; comment\nbogus line");
+        assert!(c.replay, "a file from an older version keeps instant replay on");
+        assert!(!Config::parse("replay = off").replay);
         assert_eq!(c.fps, 240);
         assert_eq!(c.height, 720);
         assert!(!c.audio);

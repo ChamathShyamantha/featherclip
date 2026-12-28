@@ -6,6 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -19,6 +20,8 @@ use crate::util::{now, timestamp, SEC};
 
 /// Seconds between forced key frames; a clip can only start on one.
 pub const KEY_INTERVAL: i64 = 2;
+/// `Shared::status` while nothing is being captured on purpose.
+pub const IDLE: &str = "Capture is off until you record";
 
 pub struct Shared {
     /// The settings capture started with. Changing any of these means
@@ -40,6 +43,12 @@ pub struct Shared {
     pub status: Mutex<String>,
     /// App time at which the current recording began; 0 when not recording.
     pub recording_since: AtomicI64,
+    /// Instant replay is switched on: keep the last seconds in memory.
+    replay_on: AtomicBool,
+    /// A recording is running or about to start.
+    record_wanted: AtomicBool,
+    /// The audio thread is capturing sound right now.
+    pub audio_live: AtomicBool,
 }
 
 impl Shared {
@@ -54,8 +63,11 @@ impl Shared {
             recording: Mutex::new(None),
             force_key: AtomicBool::new(false),
             frames: AtomicU64::new(0),
-            status: Mutex::new(String::from("starting")),
+            status: Mutex::new(String::from(if cfg.replay { "starting" } else { IDLE })),
             recording_since: AtomicI64::new(0),
+            replay_on: AtomicBool::new(cfg.replay),
+            record_wanted: AtomicBool::new(false),
+            audio_live: AtomicBool::new(false),
             live: RwLock::new(cfg.clone()),
             cfg,
         }
@@ -70,14 +82,45 @@ impl Shared {
         self.live.read().unwrap().clone()
     }
 
-    /// (seconds of video in the replay buffer, bytes it occupies).
+    /// True while instant replay is switched on.
+    pub fn replay(&self) -> bool {
+        self.replay_on.load(Ordering::Relaxed)
+    }
+
+    /// Switches instant replay on or off. Capture follows by itself: see
+    /// `wants_capture`.
+    pub fn set_replay(&self, on: bool) {
+        if on && !self.replay_on.swap(true, Ordering::Relaxed) {
+            // The buffer has to begin with a key frame.
+            self.force_key.store(true, Ordering::Relaxed);
+        } else if !on {
+            self.replay_on.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// True while something needs frames: the replay buffer or a recording.
+    /// When nothing does, the capture and audio threads let go of the
+    /// screen, the encoder and the sound device, and wait.
+    pub fn wants_capture(&self) -> bool {
+        self.replay() || self.record_wanted.load(Ordering::Relaxed)
+    }
+
+    /// True between asking for a recording and its first moment: capture
+    /// may have to wake up first.
+    pub fn recording_pending(&self) -> bool {
+        self.record_wanted.load(Ordering::Relaxed) && self.recording_since.load(Ordering::Relaxed) == 0
+    }
+
+    /// (seconds of video in the replay buffer, bytes of memory it and the
+    /// sound that goes with it take).
     pub fn buffered(&self) -> (f64, usize) {
+        let sound = self.audio.lock().unwrap().held();
         let video = self.video.lock().unwrap();
         let span = match (video.idx.front(), video.idx.back()) {
-            (Some(first), Some(last)) => (last.pts - first.pts) as f64 / SEC as f64,
+            (Some(first), Some(last)) if self.replay() => (last.pts - first.pts) as f64 / SEC as f64,
             _ => 0.0,
         };
-        (span.min(self.cfg.clip_seconds as f64), video.used())
+        (span.min(self.cfg.clip_seconds as f64), video.held() + sound)
     }
 
     /// Seconds the current recording has been running, if there is one.
@@ -245,6 +288,9 @@ fn new_path(shared: &Shared, kind: &str) -> io::Result<PathBuf> {
 /// Writes the end of the replay buffer to a new file: the last `seconds`,
 /// or everything the buffer is set to hold when `seconds` is `None`.
 pub fn save_clip(shared: &Shared, seconds: Option<u32>) -> Result<Saved, String> {
+    if !shared.replay() {
+        return Err("instant replay is switched off".into());
+    }
     let vp = shared.video_params.lock().unwrap().clone().ok_or("nothing has been captured yet")?;
     let ap = *shared.audio_params.lock().unwrap();
     // Producers queue their packets while these are held; see `Feeder`.
@@ -285,9 +331,51 @@ pub fn is_recording(shared: &Shared) -> bool {
     shared.recording.lock().unwrap().is_some()
 }
 
-/// Starts writing a new recording; it begins at the next key frame.
+/// Polls `get` until it answers, `limit` has passed or the app is closing.
+fn wait_for<T>(shared: &Shared, limit: Duration, get: impl Fn() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(value) = get() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline || shared.stopping() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Starts writing a new recording; it begins at the next key frame. With
+/// instant replay off this is also what starts capture, so it can take a
+/// moment while the encoder comes up.
 pub fn start_recording(shared: &Shared) -> Result<PathBuf, String> {
-    let vp = shared.video_params.lock().unwrap().clone().ok_or("capture is not running yet")?;
+    if is_recording(shared) {
+        return Err("already recording".into());
+    }
+    shared.record_wanted.store(true, Ordering::Relaxed);
+    let started = begin_recording(shared);
+    if started.is_err() {
+        shared.record_wanted.store(false, Ordering::Relaxed);
+    }
+    started
+}
+
+fn begin_recording(shared: &Shared) -> Result<PathBuf, String> {
+    let video = || shared.video_params.lock().unwrap().clone();
+    let was_idle = video().is_none();
+    let vp = wait_for(shared, Duration::from_secs(8), video).ok_or_else(|| {
+        let status = shared.status.lock().unwrap().clone();
+        if status.starts_with("not capturing") {
+            status
+        } else {
+            "capture did not start".to_string()
+        }
+    })?;
+    // Sound wakes up alongside the picture. The file's sound has to begin
+    // with its first frame, so give it a moment to get going.
+    if was_idle && shared.cfg.audio {
+        wait_for(shared, Duration::from_millis(1500), || shared.audio_live.load(Ordering::Relaxed).then_some(()));
+    }
     let ap = *shared.audio_params.lock().unwrap();
     let mut slot = shared.recording.lock().unwrap();
     if slot.is_some() {
@@ -316,5 +404,6 @@ pub fn start_recording(shared: &Shared) -> Result<PathBuf, String> {
 pub fn stop_recording(shared: &Shared) -> Result<Saved, String> {
     let recording = shared.recording.lock().unwrap().take().ok_or("not recording")?;
     shared.recording_since.store(0, Ordering::Relaxed);
+    shared.record_wanted.store(false, Ordering::Relaxed);
     recording.finish().map_err(|e| format!("could not finish the recording: {e}"))
 }

@@ -8,11 +8,13 @@ to the internet.
 
 ## What Featherclip handles
 
-- **Your screen and system sound.** While Featherclip runs, it keeps the last
-  few seconds or minutes of your screen and of the sound your PC plays in
-  memory, so that you can save them as a clip. That buffer is only ever held
-  in memory. It is overwritten continuously and is gone when Featherclip
-  closes.
+- **Your screen and system sound.** While Featherclip runs with instant replay
+  switched on, it keeps the last few seconds or minutes of your screen and of
+  the sound your PC plays in memory, so that you can save them as a clip.
+  That buffer is only ever held in memory. It is overwritten continuously and
+  is gone when Featherclip closes or when you switch instant replay off. With
+  instant replay off, Featherclip does not look at your screen or listen to
+  your PC's sound at all until you start a recording.
 - **Clips and recordings.** When you save a clip or make a recording,
   Featherclip writes an MP4 file to the folder you chose (by default
   `Videos\Featherclip`). Those files stay on your PC until you delete them.
@@ -31,6 +33,11 @@ your PC or what you record leaves your computer through Featherclip.
 
 If you share a clip yourself, for example by pasting it into a chat, that is
 between you and the service you share it with.
+
+The Settings page has a link to the website of Psy Labs, who make
+Featherclip. Choosing it opens that page in your own web browser, as any
+link does. Featherclip does not load the page itself and sends nothing when
+you choose it.
 
 ## Removing your data
 

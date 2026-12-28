@@ -483,9 +483,9 @@ pub fn write_clip(
     w.write_all(b"mdat")?;
     for &(is_audio, i) in &order {
         let ring = if is_audio { audio.unwrap().1 } else { video };
-        let (a, b) = ring.get(&ring.idx[i as usize]);
-        w.write_all(a)?;
-        w.write_all(b)?;
+        for piece in ring.pieces(&ring.idx[i as usize]) {
+            w.write_all(piece)?;
+        }
     }
     w.flush()?;
     Ok(ClipInfo { bytes: header + offset, duration: end - base })

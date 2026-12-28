@@ -1,9 +1,12 @@
 [package]
 name = "featherclip"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "A featherweight game clipper and screen recorder for Windows"
 license = "MIT"
+authors = ["Psy Labs"]
+homepage = "https://www.chamathshyamantha.online/"
+repository = "https://github.com/ChamathShyamantha/featherclip"
 
 [dependencies.windows]
 version = "0.101"

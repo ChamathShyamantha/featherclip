@@ -50,6 +50,10 @@ pub struct Status {
     pub buffered: f64,
     pub capacity: f64,
     pub capturing: bool,
+    /// Instant replay is switched on.
+    pub replay: bool,
+    /// A recording has been asked for and capture is waking up for it.
+    pub pending: bool,
 }
 
 struct Overlay {
@@ -87,6 +91,9 @@ pub fn paint(p: &Painter, status: &Status, toast: Option<(bool, &str)>, width: f
     let (text, tint) = match (toast, status.recording) {
         (Some((ok, text)), _) => (text.to_string(), if ok { AQUA } else { AMBER }),
         (None, Some(seconds)) => (fmt_clock(seconds), EMBER),
+        (None, None) if status.pending => ("Starting".to_string(), AMBER),
+        // Nothing is being captured, on purpose: all it offers is recording.
+        (None, None) if !status.replay => ("Ready".to_string(), PERI),
         (None, None) if status.capturing => (format!("{:.0} s", status.buffered.floor()), AQUA),
         _ => ("Starting".to_string(), AMBER),
     };
@@ -117,6 +124,8 @@ pub fn paint(p: &Painter, status: &Status, toast: Option<(bool, &str)>, width: f
             p.circle(cx, cy, 7.5, EMBER.a(if bright { 0.28 } else { 0.12 }));
             p.circle(cx, cy, 4.5, EMBER.a(if bright { 1.0 } else { 0.6 }));
         }
+        (None, None) if status.pending => p.circle(cx, cy, 4.5, AMBER),
+        (None, None) if !status.replay => p.circle_stroke(cx, cy, 6.0, FOAM.a(0.70), 1.5),
         (None, None) if status.capturing => {
             // A tiny vessel showing how full the replay buffer is.
             let level = (status.buffered / status.capacity.max(1.0)).clamp(0.0, 1.0) as f32;
@@ -138,6 +147,8 @@ pub fn paint(p: &Painter, status: &Status, toast: Option<(bool, &str)>, width: f
             let b = rect(bx, pill.cy() - BUTTON / 2.0, BUTTON, BUTTON);
             let hot = hot == i as u8 + 1;
             let ink = if i == 1 && status.recording.is_some() { EMBER } else { FOAM };
+            // With instant replay off there is nothing to save.
+            let open = if i == 0 && !status.replay { open * 0.36 } else { open };
             p.round(b, BUTTON / 2.0, FOAM.a(if hot { 0.22 } else { 0.09 } * open));
             p.round_stroke(b.inset(0.5), BUTTON / 2.0, FOAM.a(0.20 * open), 1.0);
             p.text(glyph, b, icon(13.0), ink.a(open), Align::Center);
@@ -174,6 +185,8 @@ impl Overlay {
             buffered,
             capacity: self.shared.cfg.clip_seconds as f64,
             capturing: self.shared.video_params.lock().unwrap().is_some(),
+            replay: self.shared.replay(),
+            pending: self.shared.recording_pending(),
         }
     }
 
@@ -506,7 +519,7 @@ mod tests {
             let bitmap = wic.CreateBitmap(WIDTH as u32, HEIGHT as u32, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).unwrap();
             let rt = gfx.d2d.CreateWicBitmapRenderTarget(&bitmap, &Gfx::target_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE, 96.0)).unwrap();
             let p = Painter::new(gfx.clone(), rt).unwrap();
-            let status = Status { recording: None, buffered: 12.0, capacity: 30.0, capturing: true };
+            let status = Status { recording: None, buffered: 12.0, capacity: 30.0, capturing: true, replay: true, pending: false };
             p.rt.BeginDraw();
             p.clear(Rgba(0.0, 0.0, 0.0, 0.0));
             let (_, pill, rects) = paint(&p, &status, None, 0.0, 1.0, 0, true);
