@@ -1,6 +1,8 @@
-//! The only UI: a tray icon with a menu, plus the global hotkeys.
+//! The tray icon, the global hotkeys and the message loop. Everything the
+//! user can ask for arrives here as a `Command`, whether it came from a
+//! hotkey, the tray menu, the app window or the overlay widget.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{w, PCWSTR};
@@ -14,24 +16,42 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{self, Shared};
-use crate::config::{config_path, parse_hotkey};
+use crate::config::{parse_hotkey, Config};
+use crate::library::{self, fmt_length};
 use crate::log;
+use crate::overlay;
+use crate::ui::{self, Page};
 use crate::util::{exe_dir, mb, memory_usage, wide};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_NOTE: u32 = WM_APP + 2;
 const HOTKEY_CLIP: i32 = 1;
 const HOTKEY_RECORD: i32 = 2;
+// Menu items. Other programs can post these to the "FeatherclipTray"
+// window as WM_COMMAND to drive the app.
 const CMD_CLIP: usize = 100;
 const CMD_RECORD: usize = 101;
 const CMD_FOLDER: usize = 102;
-const CMD_SETTINGS: usize = 103;
 const CMD_LOG: usize = 104;
 const CMD_QUIT: usize = 105;
+pub const CMD_OPEN: usize = 106;
 const TIMER_TRIM: usize = 1;
 const MOD_NOREPEAT: u32 = 0x4000;
 
-struct Ui {
+/// Something the user asked for.
+pub enum Command {
+    /// Save the last N seconds, or the whole replay buffer.
+    SaveClip(Option<u32>),
+    ToggleRecording,
+    OpenWindow,
+    /// Take new settings into use without interrupting capture.
+    ApplyLive(Config),
+    /// Save new settings and start the app again with them.
+    Restart(Config),
+    Quit,
+}
+
+struct Tray {
     shared: Arc<Shared>,
     icon_idle: isize,
     icon_recording: isize,
@@ -40,18 +60,30 @@ struct Ui {
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static NOTES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-static UI: OnceLock<Ui> = OnceLock::new();
+static TRAY: OnceLock<Tray> = OnceLock::new();
+static HINTED: AtomicBool = AtomicBool::new(false);
+
+fn window() -> Option<HWND> {
+    match WINDOW.load(Ordering::Relaxed) {
+        0 => None,
+        handle => Some(HWND(handle as *mut _)),
+    }
+}
 
 /// Shows a notification from any thread (or just logs it when there is no tray).
 pub fn post_note(title: &str, text: &str) {
     log!("{title}: {text}");
-    let window = WINDOW.load(Ordering::Relaxed);
-    if window != 0 {
+    if let Some(hwnd) = window() {
         NOTES.lock().unwrap().push((title.to_string(), text.to_string()));
         unsafe {
-            let _ = PostMessageW(Some(HWND(window as *mut _)), WM_NOTE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_NOTE, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+/// The app's icon, for the window's title bar and taskbar button.
+pub fn app_icon() -> isize {
+    TRAY.get().map(|t| t.icon_idle).unwrap_or(0)
 }
 
 /// A 32x32 round icon drawn in code, so the exe needs no resource file.
@@ -101,16 +133,17 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 /// Adds or refreshes the tray icon to match the recording state.
-unsafe fn show_icon(hwnd: HWND, ui: &Ui, add: bool) {
-    let recording = app::is_recording(&ui.shared);
+unsafe fn show_icon(hwnd: HWND, tray: &Tray, add: bool) {
+    let recording = app::is_recording(&tray.shared);
+    let live = tray.shared.settings();
     let mut data = icon_data(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY;
-    data.hIcon = HICON((if recording { ui.icon_recording } else { ui.icon_idle }) as *mut _);
+    data.hIcon = HICON((if recording { tray.icon_recording } else { tray.icon_idle }) as *mut _);
     let tip = if recording {
-        format!("Featherclip - recording ({} to stop)", ui.shared.cfg.hotkey_record)
+        format!("Featherclip - recording ({} to stop)", live.hotkey_record)
     } else {
-        format!("Featherclip - {} saves the last {} s", ui.shared.cfg.hotkey_clip, ui.shared.cfg.clip_seconds)
+        format!("Featherclip - {} saves the last {}", live.hotkey_clip, fmt_length(tray.shared.cfg.clip_seconds as f64))
     };
     copy_text(&mut data.szTip, &tip);
     if !Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &data).as_bool() && add {
@@ -127,13 +160,28 @@ unsafe fn balloon(hwnd: HWND, title: &str, text: &str) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 
-unsafe fn feedback(hwnd: HWND, ui: &Ui, ok: bool, title: &str, text: &str) {
-    log!("{title}: {}", text.replace('\n', " | "));
-    if ui.shared.cfg.sound {
+fn sentence(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Tells the user how something went: in the overlay widget and the app
+/// window when they are on screen, as a Windows notification when not.
+unsafe fn announce(hwnd: HWND, tray: &Tray, ok: bool, title: &str, detail: &str, short: &str) {
+    log!("{title}: {}", detail.replace('\n', " | "));
+    let live = tray.shared.settings();
+    if live.sound {
         let _ = MessageBeep(if ok { MB_OK } else { MB_ICONERROR });
     }
-    if ui.shared.cfg.notify || !ok {
-        balloon(hwnd, title, text);
+    let on_screen = overlay::is_shown() || ui::is_open();
+    overlay::toast(ok, short);
+    ui::saved(ok, short);
+    trim_soon();
+    if !on_screen && (live.notify || !ok) {
+        balloon(hwnd, title, detail);
     }
 }
 
@@ -142,53 +190,155 @@ fn describe(saved: &app::Saved) -> String {
     format!("{:.0} s, {:.1} MB\n{}", saved.seconds, mb(saved.bytes as usize), name)
 }
 
-unsafe fn save_clip(hwnd: HWND, ui: &Ui) {
-    match app::save_clip(&ui.shared) {
-        Ok(saved) => feedback(hwnd, ui, true, "Clip saved", &describe(&saved)),
-        Err(e) => feedback(hwnd, ui, false, "Could not save clip", &e),
+unsafe fn save_clip(hwnd: HWND, tray: &Tray, seconds: Option<u32>) {
+    match app::save_clip(&tray.shared, seconds) {
+        Ok(saved) => announce(hwnd, tray, true, "Clip saved", &describe(&saved), &ui::saved_text(&saved, false)),
+        Err(e) => announce(hwnd, tray, false, "Could not save clip", &e, &sentence(&e)),
     }
 }
 
-unsafe fn toggle_recording(hwnd: HWND, ui: &Ui) {
-    if app::is_recording(&ui.shared) {
-        match app::stop_recording(&ui.shared) {
-            Ok(saved) => feedback(hwnd, ui, true, "Recording saved", &describe(&saved)),
-            Err(e) => feedback(hwnd, ui, false, "Recording failed", &e),
+unsafe fn toggle_recording(hwnd: HWND, tray: &Tray) {
+    if app::is_recording(&tray.shared) {
+        match app::stop_recording(&tray.shared) {
+            Ok(saved) => announce(hwnd, tray, true, "Recording saved", &describe(&saved), &ui::saved_text(&saved, true)),
+            Err(e) => announce(hwnd, tray, false, "Recording failed", &e, &sentence(&e)),
         }
     } else {
-        match app::start_recording(&ui.shared) {
-            Ok(_) => feedback(hwnd, ui, true, "Recording started", &format!("Press {} to stop.", ui.shared.cfg.hotkey_record)),
-            Err(e) => feedback(hwnd, ui, false, "Could not start recording", &e),
+        match app::start_recording(&tray.shared) {
+            Ok(_) => {
+                let stop = format!("Press {} to stop.", tray.shared.settings().hotkey_record);
+                announce(hwnd, tray, true, "Recording started", &stop, "Recording started");
+            }
+            Err(e) => announce(hwnd, tray, false, "Could not start recording", &e, &sentence(&e)),
         }
     }
-    show_icon(hwnd, ui, false);
+    show_icon(hwnd, tray, false);
+    overlay::refresh();
+    ui::refresh();
 }
 
-unsafe fn open(path: &std::path::Path) {
-    let _ = std::fs::create_dir_all(if path.extension().is_some() { path.parent().unwrap_or(path) } else { path });
-    let target = wide(&path.to_string_lossy());
-    ShellExecuteW(None, w!("open"), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+/// Registers both hotkeys; returns the ones Windows refused.
+unsafe fn register_hotkeys(hwnd: HWND, live: &Config) -> Vec<String> {
+    let mut failed = Vec::new();
+    for (id, combo) in [(HOTKEY_CLIP, &live.hotkey_clip), (HOTKEY_RECORD, &live.hotkey_record)] {
+        let registered = match parse_hotkey(combo) {
+            Some((mods, vk)) => RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT), vk).is_ok(),
+            None => false,
+        };
+        if !registered {
+            failed.push(combo.clone());
+        }
+    }
+    failed
 }
 
-unsafe fn show_menu(hwnd: HWND, ui: &Ui) {
+unsafe fn unregister_hotkeys(hwnd: HWND) {
+    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLIP);
+    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_RECORD);
+}
+
+unsafe fn apply_live(hwnd: HWND, tray: &Tray, new: Config) {
+    unregister_hotkeys(hwnd);
+    *tray.shared.live.write().unwrap() = new.clone();
+    let written = new.save();
+    let failed = register_hotkeys(hwnd, &new);
+    if new.overlay {
+        overlay::show(&tray.shared);
+    } else {
+        overlay::hide();
+    }
+    show_icon(hwnd, tray, false);
+    ui::settings_applied();
+    if let Err(e) = written {
+        log!("could not write the settings file: {e}");
+        ui::note(false, "The settings file could not be written");
+    } else if !failed.is_empty() {
+        log!("hotkey problem: {} could not be registered", failed.join(" and "));
+        ui::note(false, &format!("{} is taken by another program", failed.join(" and ")));
+    } else {
+        ui::note(true, "Settings saved");
+    }
+}
+
+unsafe fn restart(hwnd: HWND, new: Config) {
+    if let Err(e) = new.save() {
+        log!("could not write the settings file: {e}");
+        ui::note(false, "The settings file could not be written");
+        return;
+    }
+    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["--restart", "--page", "settings"]).spawn());
+    match started {
+        Ok(_) => {
+            log!("restarting to apply new settings");
+            let _ = DestroyWindow(hwnd);
+        }
+        Err(e) => {
+            log!("could not restart: {e}");
+            ui::note(false, "Saved. Quit and reopen Featherclip to apply");
+        }
+    }
+}
+
+/// Carries out a command. Call on the main thread only.
+pub fn command(command: Command) {
+    let (Some(hwnd), Some(tray)) = (window(), TRAY.get()) else { return };
+    unsafe {
+        match command {
+            Command::SaveClip(seconds) => save_clip(hwnd, tray, seconds),
+            Command::ToggleRecording => toggle_recording(hwnd, tray),
+            Command::OpenWindow => ui::open(&tray.shared, None),
+            Command::ApplyLive(new) => apply_live(hwnd, tray, new),
+            Command::Restart(new) => restart(hwnd, new),
+            Command::Quit => {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+/// Hands memory that was only needed for a moment back to Windows, a few
+/// seconds from now. Saving a clip and anything that goes through the
+/// Windows shell (the Recycle Bin, the folder picker) leave a lot behind.
+pub fn trim_soon() {
+    if let Some(hwnd) = window() {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_TRIM, 5000, None);
+        }
+    }
+}
+
+/// Called when the app window has closed: hand the memory it used back.
+pub fn window_closed() {
+    let (Some(hwnd), Some(tray)) = (window(), TRAY.get()) else { return };
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_TRIM, 3000, None);
+        if !HINTED.swap(true, Ordering::Relaxed) && !overlay::is_shown() && tray.shared.settings().notify {
+            balloon(hwnd, "Featherclip is still running", "It keeps the replay buffer going from the tray. Right-click the icon to quit.");
+        }
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, tray: &Tray) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let cfg = &ui.shared.cfg;
+    let live = tray.shared.settings();
     let item = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
         let text = wide(text);
         let _ = AppendMenuW(menu, flags, id, PCWSTR(text.as_ptr()));
     };
-    item(MF_STRING, CMD_CLIP, &format!("Save last {} seconds\t{}", cfg.clip_seconds, cfg.hotkey_clip));
-    let record = if app::is_recording(&ui.shared) { "Stop recording" } else { "Start recording" };
-    item(MF_STRING, CMD_RECORD, &format!("{record}\t{}", cfg.hotkey_record));
+    item(MF_STRING, CMD_OPEN, "Open Featherclip");
+    let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
+    item(MF_SEPARATOR, 0, "");
+    item(MF_STRING, CMD_CLIP, &format!("Save the last {}\t{}", fmt_length(tray.shared.cfg.clip_seconds as f64), live.hotkey_clip));
+    let record = if app::is_recording(&tray.shared) { "Stop recording" } else { "Start recording" };
+    item(MF_STRING, CMD_RECORD, &format!("{record}\t{}", live.hotkey_record));
     item(MF_SEPARATOR, 0, "");
     item(MF_STRING, CMD_FOLDER, "Open clips folder");
-    item(MF_STRING, CMD_SETTINGS, "Settings (restart to apply)");
     item(MF_STRING, CMD_LOG, "Show log");
     item(MF_SEPARATOR, 0, "");
     let (working_set, _) = memory_usage();
-    let buffered = ui.shared.video.lock().map(|r| r.used()).unwrap_or(0);
+    let buffered = tray.shared.video.lock().map(|r| r.used()).unwrap_or(0);
     item(MF_GRAYED, 0, &format!("Using {:.0} MB RAM ({:.0} MB is the replay buffer)", mb(working_set), mb(buffered)));
-    item(MF_GRAYED, 0, &ui.shared.status.lock().unwrap());
+    item(MF_GRAYED, 0, &tray.shared.status.lock().unwrap());
     item(MF_SEPARATOR, 0, "");
     item(MF_STRING, CMD_QUIT, "Quit");
 
@@ -197,45 +347,51 @@ unsafe fn show_menu(hwnd: HWND, ui: &Ui) {
     let _ = SetForegroundWindow(hwnd);
     let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None).0 as usize;
     let _ = DestroyMenu(menu);
-    command(hwnd, ui, choice);
+    menu_command(tray, choice);
 }
 
-/// Runs a menu command. Other programs can trigger the same commands by
-/// posting WM_COMMAND to the "FeatherclipTray" window.
-unsafe fn command(hwnd: HWND, ui: &Ui, id: usize) {
+/// Runs a menu item, or the same id posted by another program.
+unsafe fn menu_command(tray: &Tray, id: usize) {
     match id {
-        CMD_CLIP => save_clip(hwnd, ui),
-        CMD_RECORD => toggle_recording(hwnd, ui),
-        CMD_FOLDER => open(&ui.shared.cfg.output_dir),
-        CMD_SETTINGS => open(&config_path()),
-        CMD_LOG => open(&exe_dir().join("featherclip.log")),
-        CMD_QUIT => {
-            let _ = DestroyWindow(hwnd);
+        CMD_OPEN => command(Command::OpenWindow),
+        CMD_CLIP => command(Command::SaveClip(None)),
+        CMD_RECORD => command(Command::ToggleRecording),
+        CMD_FOLDER => {
+            let dir = tray.shared.settings().output_dir;
+            let _ = std::fs::create_dir_all(&dir);
+            library::open(&dir);
         }
+        CMD_LOG => library::open(&exe_dir().join("featherclip.log")),
+        CMD_QUIT => command(Command::Quit),
         _ => {}
     }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let Some(ui) = UI.get() else { return DefWindowProcW(hwnd, msg, wparam, lparam) };
+    let Some(tray) = TRAY.get() else { return DefWindowProcW(hwnd, msg, wparam, lparam) };
     match msg {
         WM_HOTKEY => {
-            match wparam.0 as i32 {
-                HOTKEY_CLIP => save_clip(hwnd, ui),
-                HOTKEY_RECORD => toggle_recording(hwnd, ui),
-                _ => {}
+            if ui::is_binding() {
+                // The user is choosing a new shortcut and pressed a current one.
+                ui::note(false, "That shortcut is already in use");
+            } else {
+                match wparam.0 as i32 {
+                    HOTKEY_CLIP => command(Command::SaveClip(None)),
+                    HOTKEY_RECORD => command(Command::ToggleRecording),
+                    _ => {}
+                }
             }
             LRESULT(0)
         }
         WM_COMMAND => {
-            command(hwnd, ui, wparam.0 & 0xFFFF);
+            menu_command(tray, wparam.0 & 0xFFFF);
             LRESULT(0)
         }
         WM_ENDSESSION => {
             // Windows is shutting down or signing out: a recording only
             // becomes playable once its index is written, so finish it now.
-            if wparam.0 != 0 && app::is_recording(&ui.shared) {
-                match app::stop_recording(&ui.shared) {
+            if wparam.0 != 0 && app::is_recording(&tray.shared) {
+                match app::stop_recording(&tray.shared) {
                     Ok(saved) => log!("Recording saved at shutdown: {}", describe(&saved).replace('\n', " | ")),
                     Err(e) => log!("Recording failed at shutdown: {e}"),
                 }
@@ -244,7 +400,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TRAY => {
             match lparam.0 as u32 {
-                WM_RBUTTONUP | WM_LBUTTONUP => show_menu(hwnd, ui),
+                WM_LBUTTONUP => command(Command::OpenWindow),
+                WM_RBUTTONUP => show_menu(hwnd, tray),
                 _ => {}
             }
             LRESULT(0)
@@ -257,33 +414,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_TRIM => {
-            // Start-up touches a lot of memory that is never needed again;
-            // hand it back to Windows once things have settled.
+            // Start-up, and the app window once it has closed, leave a lot
+            // of memory touched that is not needed again; hand it back to
+            // Windows. Whatever is still in use comes straight back.
             let _ = KillTimer(Some(hwnd), TIMER_TRIM);
             let _ = EmptyWorkingSet(GetCurrentProcess());
             LRESULT(0)
         }
         WM_DESTROY => {
+            overlay::hide();
+            ui::close();
             let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd));
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ if msg == ui.taskbar_created && msg != 0 => {
-            show_icon(hwnd, ui, true);
+        _ if msg == tray.taskbar_created && msg != 0 => {
+            show_icon(hwnd, tray, true);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-/// Runs the tray icon and hotkeys until the user quits.
-pub fn run(shared: Arc<Shared>) {
+/// Runs the tray icon, hotkeys and windows until the user quits. `open`
+/// is the page to show straight away, if the app window should open.
+pub fn run(shared: Arc<Shared>, open: Option<Page>) {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
         let class = w!("FeatherclipTray");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
-        let ui = UI.get_or_init(|| Ui {
+        let tray = TRAY.get_or_init(|| Tray {
             shared: shared.clone(),
             icon_idle: make_icon(false),
             icon_recording: make_icon(true),
@@ -297,24 +458,22 @@ pub fn run(shared: Arc<Shared>) {
             }
         };
         WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
-        show_icon(hwnd, ui, true);
+        show_icon(hwnd, tray, true);
 
-        let mut failed = Vec::new();
-        for (id, combo) in [(HOTKEY_CLIP, &shared.cfg.hotkey_clip), (HOTKEY_RECORD, &shared.cfg.hotkey_record)] {
-            let registered = match parse_hotkey(combo) {
-                Some((mods, vk)) => RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT), vk).is_ok(),
-                None => false,
-            };
-            if !registered {
-                failed.push(combo.clone());
-            }
-        }
+        let live = shared.settings();
+        let failed = register_hotkeys(hwnd, &live);
         if failed.is_empty() {
-            log!("hotkeys: {} saves a clip, {} starts/stops recording", shared.cfg.hotkey_clip, shared.cfg.hotkey_record);
+            log!("hotkeys: {} saves a clip, {} starts/stops recording", live.hotkey_clip, live.hotkey_record);
         } else {
             let text = format!("{} could not be registered (already used by another program?). Change it in Settings.", failed.join(" and "));
             log!("hotkey problem: {text}");
             balloon(hwnd, "Featherclip hotkey unavailable", &text);
+        }
+        if live.overlay {
+            overlay::show(&shared);
+        }
+        if let Some(page) = open {
+            ui::open(&shared, Some(page));
         }
         SetTimer(Some(hwnd), TIMER_TRIM, 8000, None);
 
@@ -323,8 +482,7 @@ pub fn run(shared: Arc<Shared>) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLIP);
-        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_RECORD);
+        unregister_hotkeys(hwnd);
         WINDOW.store(0, Ordering::Relaxed);
     }
 }

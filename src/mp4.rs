@@ -628,7 +628,10 @@ mod tests {
         let info = write_clip(&mut f, &params(), &v, 0, Some((&ap, &a))).unwrap();
         drop(f);
         let data = std::fs::read(&path).unwrap();
+        // The clip list reads lengths back out of the files we write.
+        let seconds = crate::library::probe_seconds(&path).expect("the clip's length could not be read back");
         let _ = std::fs::remove_file(&path);
+        assert!((seconds - 2.0).abs() < 0.05, "120 frames at 60 fps read back as {seconds} s");
         assert_eq!(info.bytes as usize, data.len());
         let boxes = top_level(&data);
         let names: Vec<&str> = boxes.iter().map(|b| b.0.as_str()).collect();

@@ -3,7 +3,9 @@
 //! Three threads do all the work:
 //! * capture (`video.rs`): screen -> GPU colour conversion -> hardware H.264
 //! * audio (`audio.rs`): system sound -> AAC
-//! * main (`tray.rs`): tray icon, hotkeys, writing clips to disk
+//! * main (`tray.rs`): tray icon, hotkeys, writing clips to disk, and the
+//!   two things you can see: the app window (`ui.rs`) and the floating
+//!   widget (`overlay.rs`), both drawn with `gfx.rs`
 
 #![windows_subsystem = "windows"]
 
@@ -12,9 +14,13 @@ mod audio;
 mod capture;
 mod config;
 mod encoder;
+mod gfx;
+mod library;
 mod mp4;
+mod overlay;
 mod ring;
 mod tray;
+mod ui;
 mod util;
 mod video;
 
@@ -23,12 +29,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, MessageBoxW, PostMessageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, WM_COMMAND};
 
 use app::Shared;
 use util::{mb, memory_usage};
@@ -81,7 +87,7 @@ fn self_test(shared: &Arc<Shared>, mode: &str, seconds: u64) -> bool {
         })
     } else {
         std::thread::sleep(Duration::from_secs(seconds));
-        app::save_clip(shared)
+        app::save_clip(shared, None)
     };
     report_memory(shared, cpu_at_start, frames_at_start);
     match result {
@@ -96,6 +102,32 @@ fn self_test(shared: &Arc<Shared>, mode: &str, seconds: u64) -> bool {
     }
 }
 
+/// Takes the single-instance lock, which is then held until exit: a second
+/// copy would fight the first over the hotkeys. `patient` waits for a copy
+/// that is on its way out (it restarted us to apply new settings).
+unsafe fn only_instance(patient: bool) -> bool {
+    for _ in 0..if patient { 150 } else { 1 } {
+        let lock: HANDLE = CreateMutexW(None, false, w!("Local\\Featherclip.SingleInstance")).unwrap_or_default();
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        let _ = CloseHandle(lock);
+        if patient {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    false
+}
+
+/// Asks the copy that is already running to show its window.
+unsafe fn show_running_copy() -> bool {
+    let Ok(tray) = FindWindowW(w!("FeatherclipTray"), None) else { return false };
+    let mut process = 0;
+    GetWindowThreadProcessId(tray, Some(&mut process));
+    let _ = AllowSetForegroundWindow(process);
+    PostMessageW(Some(tray), WM_COMMAND, WPARAM(tray::CMD_OPEN), LPARAM(0)).is_ok()
+}
+
 fn main() {
     util::init_clock();
     util::init_log();
@@ -105,17 +137,33 @@ fn main() {
         [mode, seconds] if mode == "--test-clip" || mode == "--test-rec" => Some((mode.clone(), seconds.parse::<u64>().unwrap_or(5))),
         _ => None,
     };
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // `--tray` (used when starting with Windows) keeps the window closed.
+    let page = match args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).map(String::as_str) {
+        Some("settings") => Some(ui::Page::Settings),
+        Some("clips") => Some(ui::Page::Clips),
+        _ if has("--tray") => None,
+        _ => Some(ui::Page::Replay),
+    };
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if test.is_none() {
-            // Held until exit; a second copy would fight over the hotkeys.
-            let _instance = CreateMutexW(None, false, w!("Local\\Featherclip.SingleInstance"));
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                message("Featherclip is already running. Look for its icon in the system tray.", false);
-                return;
+        // Developer tool: draw every screen to PNG files and leave.
+        if let [flag, dir] = args.as_slice() {
+            if flag == "--ui-shot" {
+                let result = ui::screenshots(std::path::Path::new(dir));
+                if let Err(e) = &result {
+                    log!("screenshots failed: {e}");
+                }
+                util::exit(result.is_err() as u32);
             }
+        }
+        if test.is_none() && !only_instance(has("--restart")) {
+            if !show_running_copy() {
+                message("Featherclip is already running. Look for its icon in the system tray.", false);
+            }
+            return;
         }
         if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
             message(&format!("Media Foundation is not available on this PC: {e}"), true);
@@ -145,7 +193,7 @@ fn main() {
     let ok = match &test {
         Some((mode, seconds)) => self_test(&shared, mode, *seconds),
         None => {
-            tray::run(shared.clone());
+            tray::run(shared.clone(), page);
             true
         }
     };

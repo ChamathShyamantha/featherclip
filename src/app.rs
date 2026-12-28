@@ -4,8 +4,8 @@
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -15,13 +15,18 @@ use crate::config::Config;
 use crate::log;
 use crate::mp4::{half_audio_frame, write_clip, AudioParams, Mp4Stream, VideoParams};
 use crate::ring::Ring;
-use crate::util::{timestamp, SEC};
+use crate::util::{now, timestamp, SEC};
 
 /// Seconds between forced key frames; a clip can only start on one.
 pub const KEY_INTERVAL: i64 = 2;
 
 pub struct Shared {
+    /// The settings capture started with. Changing any of these means
+    /// restarting capture, so they never change while the app runs.
     pub cfg: Config,
+    /// The settings as last saved. Everything that can change without a
+    /// restart (folder, hotkeys, sounds, the widget) is read from here.
+    pub live: RwLock<Config>,
     pub stop: AtomicBool,
     pub video: Mutex<Ring>,
     pub audio: Mutex<Ring>,
@@ -33,6 +38,8 @@ pub struct Shared {
     pub frames: AtomicU64,
     /// One-line description of the running capture, for the log and tray.
     pub status: Mutex<String>,
+    /// App time at which the current recording began; 0 when not recording.
+    pub recording_since: AtomicI64,
 }
 
 impl Shared {
@@ -48,12 +55,37 @@ impl Shared {
             force_key: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             status: Mutex::new(String::from("starting")),
+            recording_since: AtomicI64::new(0),
+            live: RwLock::new(cfg.clone()),
             cfg,
         }
     }
 
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// A copy of the settings as last saved.
+    pub fn settings(&self) -> Config {
+        self.live.read().unwrap().clone()
+    }
+
+    /// (seconds of video in the replay buffer, bytes it occupies).
+    pub fn buffered(&self) -> (f64, usize) {
+        let video = self.video.lock().unwrap();
+        let span = match (video.idx.front(), video.idx.back()) {
+            (Some(first), Some(last)) => (last.pts - first.pts) as f64 / SEC as f64,
+            _ => 0.0,
+        };
+        (span.min(self.cfg.clip_seconds as f64), video.used())
+    }
+
+    /// Seconds the current recording has been running, if there is one.
+    pub fn recording_seconds(&self) -> Option<f64> {
+        match self.recording_since.load(Ordering::Relaxed) {
+            0 => None,
+            since => Some((now() - since).max(0) as f64 / SEC as f64),
+        }
     }
 }
 
@@ -195,7 +227,7 @@ fn foreground_name() -> Option<String> {
 }
 
 fn new_path(shared: &Shared, kind: &str) -> io::Result<PathBuf> {
-    let dir = &shared.cfg.output_dir;
+    let dir = &shared.live.read().unwrap().output_dir.clone();
     std::fs::create_dir_all(dir)?;
     let name = foreground_name().unwrap_or_else(|| "Desktop".into());
     let stem = format!("{name} {kind} {}", timestamp());
@@ -210,8 +242,9 @@ fn new_path(shared: &Shared, kind: &str) -> io::Result<PathBuf> {
 
 // ----------------------------------------------------------------- actions
 
-/// Writes the last `clip_seconds` of the replay buffer to a new file.
-pub fn save_clip(shared: &Shared) -> Result<Saved, String> {
+/// Writes the end of the replay buffer to a new file: the last `seconds`,
+/// or everything the buffer is set to hold when `seconds` is `None`.
+pub fn save_clip(shared: &Shared, seconds: Option<u32>) -> Result<Saved, String> {
     let vp = shared.video_params.lock().unwrap().clone().ok_or("nothing has been captured yet")?;
     let ap = *shared.audio_params.lock().unwrap();
     // Producers queue their packets while these are held; see `Feeder`.
@@ -219,7 +252,7 @@ pub fn save_clip(shared: &Shared) -> Result<Saved, String> {
     let audio = shared.audio.lock().unwrap();
 
     let newest = video.idx.back().ok_or("nothing has been captured yet")?.pts;
-    let want = newest - shared.cfg.clip_seconds as i64 * SEC;
+    let want = newest - seconds.unwrap_or(shared.cfg.clip_seconds).min(shared.cfg.clip_seconds) as i64 * SEC;
     // Start on the last key frame at or before the wanted time, or failing
     // that the oldest key frame we still have.
     let mut start = None;
@@ -275,11 +308,13 @@ pub fn start_recording(shared: &Shared) -> Result<PathBuf, String> {
         error: None,
     });
     shared.force_key.store(true, Ordering::Relaxed);
+    shared.recording_since.store(now().max(1), Ordering::Relaxed);
     Ok(path)
 }
 
 /// Stops the recording and finishes the file.
 pub fn stop_recording(shared: &Shared) -> Result<Saved, String> {
     let recording = shared.recording.lock().unwrap().take().ok_or("not recording")?;
+    shared.recording_since.store(0, Ordering::Relaxed);
     recording.finish().map_err(|e| format!("could not finish the recording: {e}"))
 }

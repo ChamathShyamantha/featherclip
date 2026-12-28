@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::util::exe_dir;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Config {
     pub fps: u32,
     pub bitrate_kbps: u32,
@@ -23,49 +23,89 @@ pub struct Config {
     pub hotkey_record: String,
     /// "auto" or "software".
     pub encoder: String,
+    /// Show the small always-on-top status widget.
+    pub overlay: bool,
+    /// Where the widget was last dragged to, in screen pixels.
+    pub overlay_pos: Option<(i32, i32)>,
 }
 
-const TEMPLATE: &str = "\
-# Featherclip settings. Restart the app after editing.
+impl Config {
+    /// The settings file for these values, with a comment on every setting.
+    pub fn render(&self) -> String {
+        let yes = |b: bool| if b { "true" } else { "false" };
+        let default_dir = self.output_dir == default_output_dir();
+        format!(
+            "\
+# Featherclip settings. The app writes this file; edit it only while the app
+# is closed.
 
 # Frames per second to capture.
-fps = 60
+fps = {fps}
 
 # Video bitrate in kbit/s. Memory used by the replay buffer is roughly
 # bitrate x clip_seconds / 8  (8000 kbit/s x 30 s = about 30 MB).
-bitrate_kbps = 8000
+bitrate_kbps = {bitrate}
 
 # How many seconds the \"save clip\" hotkey reaches back.
-clip_seconds = 30
+clip_seconds = {seconds}
 
 # Output height in pixels (for example 720). 0 keeps the monitor's resolution.
-height = 0
+height = {height}
 
 # Which monitor to capture: 0 = primary, 1 = first, 2 = second, ...
-monitor = 0
+monitor = {monitor}
 
 # Record what you hear (system audio).
-audio = true
-audio_kbps = 160
+audio = {audio}
+audio_kbps = {audio_kbps}
 
 # Draw the mouse cursor into the video.
-cursor = true
+cursor = {cursor}
 
 # Play a sound / show a notification when a clip or recording is saved.
-sound = true
-notify = true
+sound = {sound}
+notify = {notify}
 
 # Where clips and recordings go. Empty = your Videos\\Featherclip folder.
-output_dir =
+output_dir = {dir}
 
 # Hotkeys. Modifiers: Ctrl, Alt, Shift, Win. Keys: A-Z, 0-9, F1-F24,
 # Home, End, Insert, Delete, PageUp, PageDown, Pause, PrintScreen, Space.
-hotkey_clip = Ctrl+Shift+F9
-hotkey_record = Ctrl+Shift+F10
+hotkey_clip = {hotkey_clip}
+hotkey_record = {hotkey_record}
 
 # auto = GPU encoder (NVENC / Quick Sync / AMF), software = CPU fallback.
-encoder = auto
-";
+encoder = {encoder}
+
+# The small status widget that floats above other windows. It is never
+# captured, so it does not appear in clips.
+overlay = {overlay}
+overlay_pos = {overlay_pos}
+",
+            fps = self.fps,
+            bitrate = self.bitrate_kbps,
+            seconds = self.clip_seconds,
+            height = self.height,
+            monitor = self.monitor,
+            audio = yes(self.audio),
+            audio_kbps = self.audio_kbps,
+            cursor = yes(self.cursor),
+            sound = yes(self.sound),
+            notify = yes(self.notify),
+            dir = if default_dir { String::new() } else { self.output_dir.to_string_lossy().to_string() },
+            hotkey_clip = self.hotkey_clip,
+            hotkey_record = self.hotkey_record,
+            encoder = self.encoder,
+            overlay = yes(self.overlay),
+            overlay_pos = self.overlay_pos.map(|(x, y)| format!("{x}, {y}")).unwrap_or_default(),
+        )
+    }
+
+    /// Writes the settings file next to the executable.
+    pub fn save(&self) -> std::io::Result<()> {
+        std::fs::write(config_path(), self.render())
+    }
+}
 
 impl Default for Config {
     fn default() -> Config {
@@ -84,6 +124,8 @@ impl Default for Config {
             hotkey_clip: "Ctrl+Shift+F9".into(),
             hotkey_record: "Ctrl+Shift+F10".into(),
             encoder: "auto".into(),
+            overlay: true,
+            overlay_pos: None,
         }
     }
 }
@@ -108,8 +150,9 @@ impl Config {
         match std::fs::read_to_string(&path) {
             Ok(text) => Config::parse(&text),
             Err(_) => {
-                let _ = std::fs::write(&path, TEMPLATE);
-                Config::default()
+                let cfg = Config::default();
+                let _ = cfg.save();
+                cfg
             }
         }
     }
@@ -139,6 +182,10 @@ impl Config {
                 "hotkey_clip" => c.hotkey_clip = value.to_string(),
                 "hotkey_record" => c.hotkey_record = value.to_string(),
                 "encoder" => c.encoder = value.to_ascii_lowercase(),
+                "overlay" => c.overlay = truthy(value),
+                "overlay_pos" => {
+                    c.overlay_pos = value.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
+                }
                 _ => {}
             }
         }
@@ -217,17 +264,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn template_matches_defaults() {
-        let parsed = Config::parse(TEMPLATE);
+    fn default_file_matches_defaults() {
         let d = Config::default();
-        assert_eq!(parsed.fps, d.fps);
-        assert_eq!(parsed.bitrate_kbps, d.bitrate_kbps);
-        assert_eq!(parsed.clip_seconds, d.clip_seconds);
-        assert_eq!(parsed.hotkey_clip, d.hotkey_clip);
-        assert_eq!(parsed.hotkey_record, d.hotkey_record);
-        assert_eq!(parsed.output_dir, d.output_dir);
-        assert!(parsed.audio && parsed.cursor && parsed.sound && parsed.notify);
-        assert_eq!(parsed.encoder, "auto");
+        assert!(Config::parse(&d.render()) == d);
+    }
+
+    #[test]
+    fn saved_settings_read_back_the_same() {
+        let c = Config {
+            fps: 120,
+            bitrate_kbps: 16000,
+            clip_seconds: 120,
+            height: 720,
+            monitor: 2,
+            audio: false,
+            audio_kbps: 96,
+            cursor: false,
+            sound: false,
+            notify: false,
+            output_dir: PathBuf::from("D:\\Clips\\My games"),
+            hotkey_clip: "Alt+F1".into(),
+            hotkey_record: "Ctrl+Alt+R".into(),
+            encoder: "software".into(),
+            overlay: false,
+            overlay_pos: Some((-1200, 40)),
+        };
+        assert!(Config::parse(&c.render()) == c);
     }
 
     #[test]
